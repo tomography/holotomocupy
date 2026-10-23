@@ -4,8 +4,8 @@ Steps 1-5 — raw frames → HDF5, preprocess, shifts, binned data, Paganin+FBP.
 
 Step 1: read the raw projections → parallel HDF5
 Step 2: outlier removal + intensity normalisation (GPU)
-Step 3: commanded displacement + measured RHAPP → cshifts_final
-        (per-angle drift is NOT here: step 7 owns it, see its docstring)
+Step 3: commanded displacement + measured RHAPP + step 7's fitted per-angle
+        drift (correct3d_extra_files, empty on the first pass) → cshifts_final
 Step 4: binned, stitched projections for every level in range(nlevels)
 Step 4b: rotation axis, measured on bin-0 Paganin projections and added to the
         x column of cshifts_final (needs step 4's output, so it cannot be in
@@ -552,7 +552,8 @@ else:
 # ===========================================================================
 
 # All work is tiny numpy — rank 0 does it, writes result, others wait.
-def _shift_figure(path, theta, ref_dist, random_s, motion_s, rhapp_s, final_s):
+def _shift_figure(path, theta, ref_dist, random_s, motion_s, rhapp_s, extra_s,
+                  final_s):
     """Every term that went into cshifts_final, at the reference plane.
 
     Two columns, vertical and horizontal.  Top row is the terms laid over
@@ -570,6 +571,9 @@ def _shift_figure(path, theta, ref_dist, random_s, motion_s, rhapp_s, final_s):
     are four separate scans that drifted independently, so the band there is
     the real spread between them, not a residual.  A term that is identically
     zero is skipped, which is why the FT dirs plot motion and not rhapp.
+
+    extra is step 7's per-angle drift, summed over the refinement rounds
+    named in correct3d_extra_files.  It is the same at every plane.
     """
     import matplotlib
     matplotlib.use('Agg')
@@ -589,7 +593,8 @@ def _shift_figure(path, theta, ref_dist, random_s, motion_s, rhapp_s, final_s):
         tw.tick_params(axis='y', colors='0.55')
 
         for arr, lbl, c in ((rhapp_s, 'rhapp', 'tab:blue'),
-                            (motion_s, 'motion', 'tab:red')):
+                            (motion_s, 'motion', 'tab:red'),
+                            (extra_s, 'step7 extra', 'tab:green')):
             if not np.any(arr):
                 continue
             a.plot(th, arr[:, ref_dist, col], c, lw=1.3, label=lbl)
@@ -767,17 +772,55 @@ if rank == 0:
             logger.info(f'Step 3: rhapp per-plane mean, object px:  '
                         f'y={np.round(_rh_mean[:, 0], 2)}  x={np.round(_rh_mean[:, 1], 2)}')
 
+        # --- EXTRA: step 7's per-angle drift, fitted from a finished volume ---
+        # Written by step7.py as columns (horizontal, vertical) on ESRF's
+        # ntheta+1 grid, in bin-0 object px divided by correct3d_bin -- so the
+        # flip and the single factor below put it on the same grid as
+        # random_shifts.  No magnification: step 7 measures in the object
+        # plane already.
+        #
+        # A LIST, summed: once a correction is in the data, the next step 7
+        # measures only what is LEFT, so rounds accumulate rather than replace.
+        extra_shifts = np.zeros([ntheta, ndist, 2], dtype='float32')
+        if not args.correct3d_extra_files:
+            logger.info('Step 3: no correct3d_extra_files, no step-7 drift term')
+        for _p in args.correct3d_extra_files:
+            # Hard fail: a named round that is not on disk means the step-7
+            # output was lost or misspelt, and silently reconstructing without
+            # it looks exactly like a run that worked.
+            if not os.path.exists(_p):
+                raise SystemExit(f'Step 3: correct3d_extra_files names '
+                                 f'{_p}, which does not exist')
+            _raw = np.loadtxt(_p, dtype='float32')
+            if _raw.shape[0] < ntheta:
+                raise SystemExit(f'Step 3: {_p} has {_raw.shape[0]} rows, '
+                                 f'need at least ntheta={ntheta}')
+            _e = _raw[:ntheta, ::-1] * args.correct3d_bin     # (y, x), object px
+            # Mean-removed, exactly as the motion term is: a constant x shift
+            # IS the rotation axis, which step 4b measures itself a few lines
+            # below, and a constant y is a rigid object shift no tomogram can
+            # see.  Leaving them in would make step 4b cancel the x constant
+            # back out and corrupt its running rotation_axis attribute.
+            _e -= _e.mean(axis=0, keepdims=True)
+            extra_shifts += _e[:, None, :]
+            logger.info(f'Step 3: reading step7 drift from {_p} '
+                        f'(x{args.correct3d_bin}, mean removed):  '
+                        f'y ptp {np.ptp(_e[:, 0]):.3f}  x ptp {np.ptp(_e[:, 1]):.3f}')
+        if args.correct3d_extra_files:
+            logger.info(f'Step 3: step7 drift, {len(args.correct3d_extra_files)} '
+                        f'round(s) summed, object px:  '
+                        f'y ptp {np.ptp(extra_shifts[:, ref_dist, 0]):.3f}  '
+                        f'x ptp {np.ptp(extra_shifts[:, ref_dist, 1]):.3f}')
+
         # --- Sum all sources and save ---
-        # Three terms, and that is the whole model -- two with motion_src=none,
-        # where the drift term is identically zero.  ESRF's correct_motion.txt
-        # and correct_correct3D.txt are both gone; the drift is measured here
-        # from the retakes instead of read from his files, and step 7 still
-        # owns whatever is left over -- pass 1 reconstructs, step 7 fits the
-        # residual drift from that volume into correct_correct3D_extra.txt, and
-        # step 6 adds it on pass 2.  The motion term is a mean-removed
-        # quadratic, so it contributes no net translation and does not fight
-        # the step-4b axis.
-        shifts_final = random_shifts + motion_shifts + rhapp_shifts
+        # Four terms -- three with motion_src=none, where the drift term is
+        # identically zero.  ESRF's correct_motion.txt and correct_correct3D.txt
+        # are both gone; the drift is measured here from the retakes instead of
+        # read from his files, and step 7's refinement of whatever is left over
+        # comes in through correct3d_extra_files above.  Every term except the
+        # commanded sweep is mean-removed, so none of them contributes a net
+        # translation or fights the step-4b axis.
+        shifts_final = random_shifts + motion_shifts + rhapp_shifts + extra_shifts
 
         # THE ROTATION AXIS IS NOT A STEP-3 TERM.  It is measured in step 4b,
         # after step 4 and before step 5's Paganin, and added to the horizontal
@@ -805,10 +848,16 @@ if rank == 0:
         try:
             with h5py.File(fpath) as fid:
                 _th = fid['/exchange/theta'][:, 0].astype('float32')
-            _figpath = f'{os.path.dirname(os.path.abspath(sys.argv[1]))}/shifts.png'
+            # Named after the config, not just 'shifts.png': the refinement
+            # rounds re-run step 3 from a sibling config in the same directory
+            # and would otherwise overwrite the figure that shows what the
+            # previous round added.
+            _cfgpath = os.path.abspath(sys.argv[1])
+            _tag = os.path.splitext(os.path.basename(_cfgpath))[0]
+            _figpath = f'{os.path.dirname(_cfgpath)}/shifts_{_tag}.png'
             _shift_figure(_figpath, _th, ref_dist,
                           random_shifts, motion_shifts, rhapp_shifts,
-                          shifts_final)
+                          extra_shifts, shifts_final)
             logger.info(f'Step 3: wrote {_figpath}')
         except Exception as _e:                      # never lose a run to a plot
             logger.warning(f'Step 3: could not write shifts.png: {_e}')

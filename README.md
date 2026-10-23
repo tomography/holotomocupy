@@ -170,15 +170,45 @@ mpirun -np <ngpus> ./bind.sh python step6.py config_step6.conf
 ### Step 7 — Per-angle drift refinement (optional)
 
 `step7.py` re-projects a step-6 checkpoint and searches for the per-angle
-shift that minimises the entropy of an FBP reconstruction — one GPU, no MPI.
-It writes `correct_correct3D_extra.txt`, which step 6 adds to the positions it
-reads (`correct3d_extra` in the config), so refining the alignment costs a
-step-6 rerun and not a `steps15.py` one.
+shift that minimises the entropy of an FBP reconstruction. It writes
+`correct_correct3D_extra.txt` into whatever `--out` names, and **`steps15.py`
+step 3 applies it**: name the file in `correct3d_extra_files` and it is summed
+into `cshifts_final` alongside the random, rhapp and motion terms.
 
 ```bash
-python step7.py config_step6_bin2.conf
-mpirun -np <ngpus> ./bind.sh python step6.py config_step6_bin2.conf   # again
+python step7.py config_step6_bin2.conf --out drift_round1
+# then, with correct3d_extra_files=drift_round1/correct_correct3D_extra.txt:
+mpirun -np <ngpus> ./bind.sh python steps15.py config_steps15_extra1.conf
+mpirun -np <ngpus> ./bind.sh python step6.py config_step6_bin2.conf
 ```
+
+Refining the alignment therefore costs a `steps15.py` rerun from
+`start_step=3`, not just a step-6 one — which is the point. Step 6 used to
+read the file itself, adding it to the positions in its forward model, and
+that left step 4's binned data, step 4b's measured rotation axis and step 5's
+Paganin+FBP **seed volume** all built from drift-blurred projections. Going in
+at step 3 fixes every consumer at once. `Reader.read_correct3d_extra` and the
+`correct3d_extra` config key are gone, so the old path cannot be taken by
+accident.
+
+`correct3d_extra_files` is a **list**, and step 7 only ever measures what is
+left over once a correction is in the data, so successive refinement rounds
+must be named together and are summed. `correct3d_bin` says what unit step 7
+wrote in — a factor (1, 2, 4 = bin-0 px per file px), not a binning level.
+
+Getting the drift into `cshifts_final` is not quite the end of it: step 6
+refines positions as a variable block of its own, so it can still walk away
+from the corrected values. Early on it will, because the run starts from the
+step-5 Paganin+FBP volume and against an object that wrong the position
+gradient is mostly object error rather than misalignment. **`pos_start_iter=N`**
+holds positions at what `read_pos` set until iteration `N`, by zeroing
+`rho[pos]` for those iterations; the conjugate direction starts at zero, so
+positions restart on steepest descent when they unfreeze. It counts absolute
+iterations, like `start_iter`, so it only bites on the rung that starts from
+zero — the AtomiumS1 FT configs use `8` at bin 2 and `0` at bin 1 and bin 0,
+where positions arrive already settled. Pair it with a `rho[pos]` that anneals
+down the rungs (FT uses 0.32 / 0.16 / 0.08, HT 0.04 / 0.02 / 0.01) so the step
+shrinks as the voxels do.
 
 The algorithm is `holotomocupy.autofocus`; `tests/find_shifts_extra` tests it
 and `tests/find_shifts_extra/doc/nelder_mead.pdf` writes it up. It currently
@@ -334,6 +364,9 @@ bin=1                          # binning level (0 = full resolution, 1 = 2×, ..
 niter=257                      # number of BH iterations
 nchunk=8                       # projection chunk size (tune to GPU memory)
 start_iter=0                   # resume from this iteration (0 = fresh start)
+upsample_type=nearest          # interpolation when start_iter>0 resumes at a finer
+                               # bin: nearest (np.repeat) | cubic (Catmull-Rom)
+pos_start_iter=0               # hold positions fixed until this iteration (0 = never)
 err_step=8                     # compute/print error every N iterations (-1 = never)
 vis_step=8                     # save checkpoint every N iterations (-1 = never)
 

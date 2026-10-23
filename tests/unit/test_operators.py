@@ -52,17 +52,16 @@ def re(*shape):
 
 
 def test_tomo_R_adjoint():
-    """<R u, d> == <u, RT d>, at nd = n and at the oversampled nd = 2n."""
+    """<R u, d> == <u, RT d>.  R and RT share no code, so a dropped sample or
+    a wrong phase shows up here and nowhere else."""
     from holotomocupy.tomo import Tomo
     n, nz, ntheta = 48, 4, 31
     theta = np.linspace(0, np.pi, ntheta, endpoint=False).astype('float32')
-    for nd in (n, 2 * n):
-        cl = Tomo(n, nz, theta, -1.0, nd=nd)
-        u = cp.asarray(cx(nz, n, n))
-        d = cp.asarray(cx(ntheta, nz, nd))
-        Ru, RTd = cl.R(u), cl.RT(d)
-        dot_close(f'Tomo R/RT adjoint (nd={nd})',
-                  redot(Ru, d), redot(u, RTd), Ru, d)
+    cl = Tomo(n, nz, theta, -1.0)
+    u = cp.asarray(cx(nz, n, n))
+    d = cp.asarray(cx(ntheta, nz, n))
+    Ru, RTd = cl.R(u), cl.RT(d)
+    dot_close('Tomo R/RT adjoint', redot(Ru, d), redot(u, RTd), Ru, d)
 
 
 def test_shift_adjoint():

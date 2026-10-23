@@ -150,7 +150,10 @@ def _convergence(tabs, a):
         b.set_yscale(yl); b.set_xlabel('iteration'); b.grid(alpha=0.3)
         b.set_ylabel('F0'); b.legend(fontsize=8); b.set_title(tt, fontsize=10)
     ax[1].set_xlim(-1, min(50, a.niter))
-    fig.suptitle(f'Convergence, PSF sigma={a.sigma:g} in the DATA, {a.niter} iterations.  '
+    # The noise state belongs in the title: it is what decides whether matched
+    # or MISMATCH ends lower.
+    noise = 'noiseless' if a.photons == 0 else f'{a.photons:g} photons/px'
+    fig.suptitle(f'Convergence, PSF sigma={a.sigma:g} in the DATA, {a.niter} iterations, {noise}.  '
                  f'matched vs MISMATCH share the same data; control does not.', fontsize=10)
     fig.tight_layout(rect=(0, 0, 1, 0.92))
     o = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -189,7 +192,10 @@ def _figure(vols, truth, out, a):
     for r_ in ax:
         for b in r_:
             b.set_xticks([]); b.set_yticks([])
-    fig.suptitle(f'Data made with PSF sigma={a.sigma:g} (NOISELESS).  '
+    # Say which run this is: the noise flips the ranking, so a figure labelled
+    # NOISELESS when --photons was given is actively misleading.
+    noise = 'NOISELESS' if a.photons == 0 else f'{a.photons:g} photons/px'
+    fig.suptitle(f'Data made with PSF sigma={a.sigma:g} ({noise}).  '
                  f'Reconstructed with it (matched), without it (MISMATCH), '
                  f'and with no blur anywhere (control).', fontsize=11)
     fig.tight_layout(rect=(0, 0, 1, 0.94))

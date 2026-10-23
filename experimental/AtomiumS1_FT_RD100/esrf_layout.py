@@ -438,14 +438,23 @@ class Layout:
         self.pfile = pfile
         self.dirs = [d.rstrip('/') for d in
                      sorted(glob.glob(f'{self.path}/{pfile}_[0-9]_/'))]
-        if not self.dirs:
+        # In nxvds flavour the frames come from the NXtomo, so a plane whose
+        # EDFs were never staged still counts: HT_RD000 has only _1_/ on disk
+        # but four plane NXtomos.  The 4-digit glob skips _NFP_before_000k.nx.
+        _nxplanes = sorted(glob.glob(
+            f'{self.path}/{pfile}/projections/{pfile}_[0-9][0-9][0-9][0-9].nx'))
+        if not self.dirs and not _nxplanes:
             raise SystemExit(
                 f'no distance directories match {self.path}/{pfile}_[0-9]_/\n'
+                f'and no plane NXtomo matches '
+                f'{self.path}/{pfile}/projections/{pfile}_000k.nx\n'
                 f'check `path` and `pfile`; try: ls -d {self.path}/{pfile}*')
-        self.ndist = len(self.dirs)
+        self.ndist = max(len(self.dirs), len(_nxplanes))
+        self.dirs_missing = [k for k in range(self.ndist)
+                             if not os.path.isdir(self.dname(k))]
 
-        self.h5files = [(sorted(glob.glob(f'{d}/*.h5')) or [None])[0]
-                        for d in self.dirs]
+        self.h5files = [(sorted(glob.glob(f'{self.dname(k)}/*.h5')) or [None])[0]
+                        for k in range(self.ndist)]
         # The master link table wins over the _000k naming when it exists: a
         # re-taken plane's metadata lives under the later scan.
         _master = f'{self.path}/{pfile}/projections/{pfile}.nx'
@@ -465,7 +474,9 @@ class Layout:
             self.flavour = 'nxvds' if _nx_is_virtual(self.nxfiles[0]) else 'ewoks'
             if self.flavour == 'nxvds':
                 _miss, _tot = _nx_missing_sources(self.nxfiles[0])
-                if _miss and self.nproj_files(0) > 0:
+                # Demoting is only safe when every plane has EDFs to fall back
+                # on; otherwise stay nxvds so nx() refuses rather than fabio.
+                if _miss and self.nproj_files(0) > 0 and not self.dirs_missing:
                     # Our eagle copies flatten the ESRF tree (the <sample>
                     # level is gone), so the sources recorded relative to the
                     # .nx never resolve.  The EDFs hold the same frames: take
@@ -475,20 +486,23 @@ class Layout:
                     self.flavour = 'ewoks'
         else:
             raise SystemExit(
-                f'{self.dirs[0]} has no *.h5 and {self.nxfiles[0]} does not '
+                f'{self.dname(0)} has no *.h5 and {self.nxfiles[0]} does not '
                 f'exist -- cannot find the scan geometry for {pfile}')
 
+        self._nx = {}       # k -> NxFrames, opened on the first frame read
+
         # ntheta: TOMO_N in the .info is authoritative in both flavours and
-        # needs no filename archaeology.  The old ref0000_*.edf trick is kept
-        # only as a fallback for a directory with no sidecar.
+        # needs no filename archaeology.  A plane with no EDFs has no sidecar
+        # either, so the NXtomo's tomo_n comes next; the ref0000_*.edf trick is
+        # the last fallback.
         info = self.info(0)
         if 'TOMO_N' in info:
             self.ntheta = int(float(info['TOMO_N']))
+        elif self.flavour == 'nxvds':
+            self.ntheta = self.nx(0).tomo_n
         else:
             self.ntheta = max(int(f.split('_')[-1].split('.')[0])
-                              for f in glob.glob(f'{self.dirs[0]}/ref0000_*.edf'))
-
-        self._nx = {}       # k -> NxFrames, opened on the first frame read
+                              for f in glob.glob(f'{self.dname(0)}/ref0000_*.edf'))
 
         # Prefer the EDF count: it is free, and where both exist the two agree
         # (20 flats per batch, 20 darks on this scan).  A pure-NXtomo drop has
@@ -525,7 +539,10 @@ class Layout:
         return sorted(glob.glob(f'{self.dname(k)}/dark[0-9]*.edf'))[:nmax]
 
     def info(self, k):
-        return read_info(f'{self.dname(k)}/{self.pfile}_{k + 1}_.info')
+        # Empty, not an error: a plane reached through the NXtomo alone has no
+        # sidecar, and every caller here treats a missing key as "skip".
+        path = f'{self.dname(k)}/{self.pfile}_{k + 1}_.info'
+        return read_info(path) if os.path.exists(path) else {}
 
     def exposure(self, k=0):
         """(count time s, latency s) per frame, or (None, None).

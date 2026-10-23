@@ -225,7 +225,18 @@ def measure_rhapp(lay, ref_dist, args, motion=None):
     for k in range(ndist):
         src = lay.shift_source(k)
         if not os.path.exists(src):
-            raise SystemExit(f'estimate_rhapp: no shift table for plane {k + 1}: {src}')
+            # Zero commanded displacement means ESRF writes no table at all,
+            # so on an RD000 scan zeros are the truth, not a missing file.
+            # Only the NXtomo's absence makes it a half-copied scan.
+            if not os.path.exists(lay.nxfiles[k]):
+                raise SystemExit(
+                    f'estimate_rhapp: no shift table for plane {k + 1}: {src}\n'
+                    f'and no NXtomo at {lay.nxfiles[k]} either -- '
+                    'the scan directory is incomplete')
+            print(f'  no commanded displacement at plane {k + 1}, using zeros '
+                  '-- expected only on an RD000 scan')
+            tables.append(np.zeros((ntheta, 2), dtype='float64'))
+            continue
         tables.append(np.loadtxt(src, dtype='float64')[:ntheta])
     tables = np.stack(tables, axis=1)                       # [ntheta, ndist, 2]
 

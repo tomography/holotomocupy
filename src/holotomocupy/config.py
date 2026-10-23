@@ -64,8 +64,12 @@ class _Cfg:
         v = self._c.get(key, fallback=None)
         return v.strip() if v and v.strip() else None
 
-    def list(self, key, cast=str, fallback=_MISSING, sep=","):
+    # cast=None, not cast=str: inside this class body `str` is the method
+    # above, not the builtin, so the obvious default silently built a list of
+    # bound-method calls.  Every caller so far passed int or float explicitly.
+    def list(self, key, cast=None, fallback=_MISSING, sep=","):
         s = self.str(key, "" if fallback is _MISSING else fallback)
+        cast = cast or (lambda x: x)
         return [cast(x.strip()) for x in s.split(sep) if x.strip()]
 
     def rel(self, p):
@@ -95,53 +99,13 @@ _MODELS = ('intensity', 'amplitude')
 def _parse_model(cfg):
     """The data-misfit model: 'amplitude' (default) or 'intensity'.
 
-    Both compare the SAME forward intensity K|psi|^2 -- where K is the one
-    Gaussian of psf_sigma -- against the same measured intensity d.  They differ
-    only in the space the comparison is made in.  With a = sqrt(K|psi|^2):
-
-        intensity   F0 = 1/N sum W (a^2 - d  )^2
-        amplitude   F0 = 1/N sum W (a   - sqrt(d))^2
-
-    so psf_sigma is orthogonal to this knob and works in both; amplitude at
-    psf_sigma=0 is exactly the misfit the solver used before it moved to
-    intensity.
-
-    Which is right is a noise question.  sqrt is the variance-stabilizing
-    transform of the Poisson distribution, so under photon-counting noise the
-    residuals of the AMPLITUDE model have constant variance and it is the
-    correctly weighted least squares; under additive/read-dominated noise that
-    is true of the INTENSITY model instead.  The two are related by
-    (a^2 - d) = (a - sqrt(d))(a + sqrt(d)), i.e. the intensity misfit is the
-    amplitude misfit with an extra per-pixel weight (a + sqrt(d))^2 ~ 4d, which
-    is exactly the Poisson variance -- it over-weights bright pixels by their
-    own intensity.  On noiseless, exactly-modelled data both have the same
-    global minimum.
-
-    Practical consequences, all from that ~4d factor (data are flat-field
-    normalized, so d ~ 1 and the factor is ~4):
-
-      * err is ~4x SMALLER under amplitude and the two are not comparable.
-      * lam_laplacian must be divided by ~4 when switching to amplitude.  It
-        weighs a pure object penalty, which does not care what space the data
-        misfit lives in, against an F0 that just shrank ~4x -- an unscaled lam
-        would quietly be a 4x heavier regularizer.
-      * lam_prbfit, by contrast, CARRIES OVER UNCHANGED.  PrbfitTerm follows
-        this same knob, so its residual is amplitude-type exactly when F0 is and
-        shrinks by the same ~4; the ratio it multiplies is already invariant.
-        That is why it was tied to the knob rather than pinned to intensity.
-      * rho is a ratio between variable blocks and the F0 part of every block
-        rescales together, so rho carries over unchanged once the lam's do.
-      * amplitude divides by a and by a^3, so unlike intensity it needs a floor
-        (Rec._AMP_FLOOR) and can stiffen where the model predicts near-zero.
+    See docs/source/pipeline.md for the derivation.  Switching to amplitude
+    wants lam_laplacian divided by ~4 (lam_prbfit and rho carry over) and makes
+    err ~4x smaller, so a config's runs either side of the switch are not
+    comparable.  The default changed on 2026-10-03: amplitude needs ~2.4x fewer
+    iterations purely from conditioning, so a config that does not pin model=
+    silently changed behaviour on that date.
     """
-    # DEFAULT CHANGED 2026-10-03: amplitude, not intensity.  Measured on the
-    # synthetic pair (see experimental/README), amplitude needs ~2.4x fewer
-    # iterations purely from conditioning, and it is the correctly weighted
-    # least squares under photon-counting noise.  Every config that pins
-    # model= explicitly is unaffected; a config that does not now gets
-    # amplitude, and its lam_laplacian wants dividing by ~4 (see above) and
-    # its err is ~4x smaller, so it is NOT comparable with that config's own
-    # older runs.
     model = cfg.str("model", fallback="amplitude").strip().lower()
     if model not in _MODELS:
         raise ValueError(f"{cfg._source}: model must be one of {_MODELS}, "
@@ -168,11 +132,6 @@ def parse_args(config_file):
     args.n           = cfg.int("n")
     args.nzobj       = cfg.int("nzobj")
     args.nobj        = cfg.int("nobj")
-    # Detector oversampling of the Radon transform: the projection plane is
-    # nobj*tomo_upsample wide while the object stays nobj wide, so the object
-    # can sit on a 2x coarser x/y grid than the data.  1 (default) is the
-    # historical behaviour, R: [nzobj, nobj, nobj] -> [ntheta, nzobj, nobj].
-    args.tomo_upsample = cfg.int("tomo_upsample", fallback=1)
     args.ndist       = cfg.int("ndist")
     args.paganin     = cfg.int("paganin")
     args.mask        = cfg.float("mask")
@@ -181,12 +140,6 @@ def parse_args(config_file):
     # detector px.  Per-bin, so halve it at each step of the ladder.
     args.psf_sigma = cfg.float("psf_sigma", fallback=0.0)  # binned detector px
 
-    # Which space the data misfit is measured in, 'intensity' (default, the
-    # historical behaviour) or 'amplitude'.  Orthogonal to psf_sigma: both
-    # models blur the model intensity with the same K.  See _parse_model --
-    # in particular that lam_laplacian must be divided by ~4 when switching to
-    # amplitude while lam_prbfit carries over unchanged, and that err is not
-    # comparable across the two.
     args.model = _parse_model(cfg)
 
     args.lam_prbfit    = cfg.float("lam_prbfit")
@@ -202,11 +155,9 @@ def parse_args(config_file):
     # error every N iterations inside each trial.
     args.rho_trial_error_step = cfg.int("rho_trial_error_step", fallback=-1)
 
-    # Out-of-grid detector pixels: with eff_demag > 1 a detector pixel maps
-    # back outside the object grid whenever nobj < n*max(eff_demag). Such
-    # pixels carry only the shift kernel's boundary condition, so by default
-    # Rec._build_data_mask drops them from the data fit. mask_oob_margin is
-    # slack in detector pixels on top of the worst-case position shift.
+    # Detector pixels that map back outside the object grid carry only the
+    # shift kernel's boundary condition, so Rec._build_data_mask drops them.
+    # The margin is slack on top of the worst-case position shift, in det px.
     args.mask_oob        = cfg.bool ("mask_oob",        fallback=True)
     args.mask_oob_margin = cfg.float("mask_oob_margin", fallback=2.0)
 
@@ -216,11 +167,9 @@ def parse_args(config_file):
     # disagreement — 4 extra sweeps per iteration, for verification only.
     args.fused_hessian       = cfg.bool("fused_hessian",       fallback=True)
     args.check_fused_hessian = cfg.bool("check_fused_hessian", fallback=False)
-    # Plot the real functional against the quadratic model that picked
-    # alpha, on every checkpoint_step iteration (Rec.check_approximation).
-    # npp extra evaluations of the full functional per triggered iteration,
-    # so it is off by default. Not named check_approximation: args are
-    # copied onto Rec verbatim and would shadow the method.
+    # Plot the real functional against the quadratic model that picked alpha
+    # (Rec.check_approximation), every checkpoint_step iterations.  Not named
+    # check_approximation: args are copied onto Rec and would shadow it.
     args.check_approx = cfg.bool("check_approx", fallback=False)
 
     args.niter  = cfg.int("niter")
@@ -236,37 +185,53 @@ def parse_args(config_file):
     # solver, not when running it.
     args.debug_step = cfg.int("debug_step", fallback=-1)
     args.start_iter = cfg.int("start_iter")
+    # Hold positions at what read_pos set (step 7's drift, folded into
+    # cshifts_final by steps15 step 3, included) for the first pos_start_iter
+    # iterations: the object is still garbage there, so the position gradient
+    # only drags them off it. Absolute iteration, like start_iter.
+    args.pos_start_iter = cfg.int("pos_start_iter", fallback=0)
 
     args.rotation_center_shift = cfg.float("rotation_center_shift")
     args.bin           = cfg.int("bin")
 
-    # Step 7's answer: a per-angle shift ADDED to the positions read from the
-    # h5, so a refit only costs a step-6 rerun.  Absent file = no-op.
-    #
-    # A relative path resolves against the CONFIG's directory, not the cwd:
-    # step7.py writes the file next to the config, but polaris_run.sh runs
-    # step6 from the PARENT directory, so a cwd-relative default silently
-    # missed it and the rerun changed nothing.
-    #
-    # NOTE correct3d_bin is a FACTOR (1, 2, 4 = raw px per file px), NOT a
-    # level like `bin`, and deliberately so: it must match the binning ESRF
-    # stamped on the file, which steps15 cross-checks against
-    # esrf_meta.bin_from_pixelsize (a physical factor), and 0 is already taken
-    # as "derive it from <pfile>_rec_.info".  read_pos scales by
-    # correct3d_bin / 2**bin.
-    args.correct3d_extra      = cfg.int("correct3d_extra", fallback=1)
-    _extra_file = cfg.str("correct3d_extra_file",
-                          fallback="correct_correct3D_extra.txt")
-    args.correct3d_extra_file = (_extra_file if os.path.isabs(_extra_file)
-                                 else os.path.join(cfg.here, _extra_file))
-    args.correct3d_bin        = cfg.int("correct3d_bin", fallback=1)
-    # Shift interpolation: 'cubic' (B-spline, 4x4 taps) or 'fft' (Fourier
-    # shift theorem).  'cubic' is the default HERE, unlike step 0: a
-    # multi-distance scan has magnification != 1 at every plane but the
-    # first, so 'fft' takes the chirp-z on nearly every call -- 7-30x slower
-    # and 8-16x the scratch (tests/performance/bench_shift.py).  Step 0 is
-    # single-distance, m == 1, a plain phase ramp, and defaults to 'fft'.
+    # The binning step 7's correct_correct3D_extra.txt is WRITTEN in -- a
+    # FACTOR (1, 2, 4 = bin-0 px per file px), not a level like `bin`.  Step 6
+    # no longer reads that file, but step7.py shares this parser and needs the
+    # unit to write it; steps15 reads the same key to fold it back in.
+    args.correct3d_bin = cfg.int("correct3d_bin", fallback=1)
+
+    # tomo_upsample is RETIRED: the object grid and the projection plane share
+    # one pitch.  A config that still asks for 2 means a different object grid
+    # and a different answer, so stop rather than silently reconstruct the
+    # wrong thing; 1 was always a no-op and only needs deleting.
+    if cfg.float("tomo_upsample", fallback=1.0) != 1.0:
+        raise SystemExit(
+            f"tomo_upsample in {config_file} is retired: the object grid and "
+            f"the projection plane share one pitch now. Set nobj to the "
+            f"projection width and delete the key.")
+
+    # correct3d_extra is RETIRED here -- steps15 step 3 folds step 7's drift
+    # into cshifts_final.  Stop rather than ignore it: an unknown key is
+    # dropped silently, and a run that lost a 40 px correction looks fine.
+    if cfg.int("correct3d_extra", fallback=0):
+        _stale = cfg.rel(cfg.str("correct3d_extra_file",
+                                 fallback="correct_correct3D_extra.txt"))
+        if os.path.exists(_stale):
+            raise SystemExit(
+                f"correct3d_extra=1 in {config_file}, but step 6 no longer "
+                f"applies it: {_stale} must be named in correct3d_extra_files "
+                f"in the steps15 config and folded in by a start_step=3 rerun. "
+                f"Delete the key once that is done.")
+        print(f"WARNING: correct3d_extra in {config_file} is retired and "
+              f"ignored; step 3 applies the drift now. No file at {_stale}, "
+              f"so this run is unaffected.")
+    # 'cubic' (B-spline) or 'fft'.  cubic by default here, unlike step 0: with
+    # magnification != 1 'fft' takes the chirp-z on nearly every call, 7-30x
+    # slower and 8-16x the scratch (tests/performance/bench_shift.py).
     args.shift_type    = cfg.str("shift_type", fallback="cubic")
+    # Interpolation when a checkpoint is resumed at a finer binning (start_iter
+    # > 0): 'nearest' (np.repeat, historical) or 'cubic' (Catmull-Rom).
+    args.upsample_type = cfg.str("upsample_type", fallback="nearest")
     args.log_level     = cfg.str("log_level", fallback="WARNING")
     args.energy        = cfg.float("energy", fallback=None)
     args.method        = cfg.int("method",        fallback=0)
@@ -279,11 +244,9 @@ def parse_args(config_file):
     args.init_vol       = cfg.opt_str("init_vol")
     args.init_vol_scale = cfg.float("init_vol_scale", fallback=1.0)
 
-    # Mosaic: one .h5 per tile, {path_out}/{pfile}_{tile}.h5.  Empty tiles=
-    # is single-tile mode and leaves everything below None.  mosaic_file is
-    # a NAME, not a file that has to exist: MosaicReader only uses it to
-    # find the shared initial object {pfile}_obj.h5, exactly as step6 of
-    # the YY037A pipeline uses {pfile}_mosaic.h5.
+    # Mosaic: one .h5 per tile, {path_out}/{pfile}_{tile}.h5; empty tiles= is
+    # single-tile mode.  mosaic_file is a NAME, not a file that must exist --
+    # MosaicReader only uses it to find the shared {pfile}_obj.h5.
     args.tiles = cfg.list("tiles", str)
     if args.tiles:
         if not args.pfile:
@@ -351,10 +314,8 @@ def parse_args_step0_nx(config_file):
     args.checkpoint_step = cfg.int("checkpoint_step", fallback=-1)
     args.error_step      = cfg.int("error_step",      fallback=32)
     args.rho             = cfg.list("rho", float)
-    # Optional rho tuning, as in parse_args: False (default) -> args.rho is
-    # used as-is; True -> RecNFP first coordinate-searches rho[prb], then
-    # rho[pos], around args.rho with silent rho_estimate_niter-iteration
-    # trials.  rho[proj] is the reference scale and is left alone, exactly as
+    # As in parse_args: True coordinate-searches rho[prb] then rho[pos] with
+    # short trials.  rho[proj] is the reference scale and is left alone, as
     # rho[obj] is in the 3-D search.  See RecNFP.estimate_rho_coord.
     args.estimate_rho       = cfg.bool("estimate_rho",       fallback=False)
     args.rho_estimate_niter = cfg.int ("rho_estimate_niter", fallback=16)
@@ -408,35 +369,27 @@ def parse_args_steps15(config_file):
                              + " / ".join(allowed))
         return v
 
-    # Where the rotation axis comes from.  'config' (the default, and what
-    # every pre-existing experiment folder gets) keeps the historical
-    # behaviour: the number typed into rotation_center_shift below is added
-    # to the horizontal shift column at step 4, step 5 and step 6
-    # independently.  'measured' has step 3 estimate the axis from opposed
-    # (theta, theta+180) projection pairs and fold it into cshifts_final
-    # once, so the three consumers cannot disagree and the config stays at 0.
-    #
-    # The two are mutually exclusive by construction: with 'measured' the
-    # offset is already inside cshifts_final, so a non-zero
-    # rotation_center_shift would be counted a second time.  steps15 refuses
-    # that combination rather than quietly doubling the axis offset.
+    # 'config' adds rotation_center_shift at steps 4, 5 and 6 independently;
+    # 'measured' folds a step-3 estimate into cshifts_final once.  Mutually
+    # exclusive: with 'measured' a non-zero shift would be counted twice, and
+    # steps15 refuses that pair rather than doubling the axis offset.
     args.center_src = _src("center_src", ("config", "measured"),
                            fallback="config")
 
-    # Where the sample drift comes from.  'none' (the default, and what the
-    # pipeline did before the retake estimator existed) carries no drift term
-    # in step 3 and leaves the whole of it to step 7, which fits it out of a
-    # finished volume.  'quali' has step 3 measure it from the post-scan
-    # retakes -- see estimate_quali_motion.py -- and step 7 then only refines
-    # what is left.  'quali' is only worth selecting on a scan where the
-    # estimator has been validated against quali.mat.
+    # Sample drift: 'none' leaves all of it to step 7, 'quali' measures it at
+    # step 3 from the post-scan retakes and step 7 then refines the residual.
+    # Only pick 'quali' where the estimator was validated against quali.mat.
     args.motion_src = _src("motion_src", ("none", "quali"), fallback="none")
 
-    # Take rotation_center_shift from ESRF's own nabu configs instead of the
-    # number typed below.  <pfile>_/naburec/*.conf records
-    # rotation_axis_position on the <pfile>_rec_ grid, which is exactly the
-    # axis Peter reconstructed with, so reading it back beats re-deriving it --
-    # and it cannot go stale when he re-drops the directory.  The conversion
+    # Step 7's per-angle drift, folded into cshifts_final at step 3 so steps 4,
+    # 4b and 5 see it too.  A LIST because step 7 measures the RESIDUAL, so
+    # successive rounds must be summed, not replaced; paths resolve against the
+    # config's directory.  correct3d_bin is a FACTOR (bin-0 px per file px),
+    # not a level like `bin`.
+    args.correct3d_extra_files = [cfg.rel(p) for p in
+                                  cfg.list("correct3d_extra_files", fallback="")]
+    args.correct3d_bin = cfg.int("correct3d_bin", fallback=1)
+
     _n             = cfg.int  ("n",    fallback=0)
     _nobj          = cfg.int  ("nobj", fallback=0)
     args.n         = _n    if _n    > 0 else None

@@ -239,3 +239,9 @@ demo/data/
 *.tif
 
 tmp/
+
+# Local displacement study: scratch grids and scripts, not part of the package
+tests/disp_study/
+
+# Cross-arm result tables and figures, regenerated from the job logs
+experimental/AtomiumS1_results/

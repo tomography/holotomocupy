@@ -91,11 +91,9 @@ class RecNFP:
         if not hasattr(self, 'rho_trial_error_step'):
             self.rho_trial_error_step = -1
 
-        # Detector PSF as ONE Gaussian on the detector
-        # INTENSITY (see the F0 block and psf.psf_taps).  sigma is in detector
-        # pixels of the grid the data is on -- for NFP that is the unbinned
-        # detector, so no bin factor enters.  Absent or 0 -> psf_w is None and
-        # _blur is the identity, which is the pre-PSF behaviour exactly.
+        # One Gaussian on the detector INTENSITY, sigma in detector px of the
+        # grid the data is on -- unbinned for NFP, so no bin factor enters.
+        # 0 gives psf_w None and _blur the identity, i.e. the pre-PSF path.
         self.psf_sigma, self.psf_w = psf_taps(getattr(args, 'psf_sigma', 0.0))
         if self.psf_w is not None and self.rank == 0:
             logger.info(
@@ -468,15 +466,11 @@ class RecNFP:
         check = getattr(self, 'check_fused_hessian', False)
         Qgg, Bge, Qee = self.allreduce_scalars(*self.hessian3(vars, grads, etas))
 
-        # First iteration is steepest descent: etas is zero, so the sweep
-        # measured Bge = Qee = 0 and only the ratio needs the special case.
-        #
-        # powell_restart floors beta at 0 (Bge < 0 means the new gradient
-        # couples negatively to the old direction, so beta*e points away from
-        # descent and dropping it is a valid CG restart).  OFF by default here:
-        # it is a change of ALGORITHM, not of cost, and beta really does come
-        # out negative on most iterations of this problem, so leaving it off
-        # keeps the fused path arithmetically identical to the three-sweep one.
+        # First iteration is steepest descent: etas is zero, so Bge = Qee = 0
+        # and only the ratio needs the special case.  powell_restart floors
+        # beta at 0, a valid CG restart -- off by default because beta really
+        # is negative on most iterations here, so turning it on changes the
+        # ALGORITHM rather than matching the three-sweep path.
         beta = 0.0 if i == self.start_iter else Bge / Qee
         if getattr(self, 'powell_restart', False):
             beta = max(beta, 0.0)
@@ -559,55 +553,12 @@ class RecNFP:
 
     ####### F0(x0) = 1/n \|g(K|x0|^2, d)\|_2^2
     #
-    # TWO MISFIT MODELS, selected by self.model, exactly as in rec_mpi.Rec.F0
-    # (read the long comment there; this is the same thing with W = 1).  With
-    # I = |x|^2, J = K I the blurred MODEL intensity, a = sqrt(J) and
-    # s = sqrt(d):
+    # The two misfit models of docs/source/pipeline.md, with W = 1: NFP never
+    # shifts the object off its own grid, so every detector pixel is in range
+    # and there is no detector mask.  d is the measured INTENSITY in both.
     #
-    #   intensity   F0 = 1/N sum (J - d)^2
-    #   amplitude   F0 = 1/N sum (a - s)^2
-    #
-    # PSF WORKS IN BOTH and sits in the same place in both: the detector PSF
-    # from the finite focal spot and the detector PSF blur INTENSITY,
-    # incoherently, so neither can be folded into cl_prop.D (which is coherent)
-    # and their only legal home is on I.  Both are Gaussian, so they are carried
-    # as ONE Gaussian K (see psf.psf_blur; it is self-adjoint, so K^T is
-    # literally K), the identity when psf_sigma is unset.  The amplitude model
-    # then compares sqrt(K I) against sqrt(d) -- the blur stays on intensity and
-    # only the COMPARISON moves -- which at psf_sigma = 0 is exactly the misfit
-    # the step0 drivers used before the move to intensity.
-    #
-    # d IS THE MEASURED INTENSITY IN BOTH, not its square root.  The step0.py
-    # drivers used to take the sqrt on load, back when the only misfit was the
-    # amplitude one; they no longer do, and gen_data generates intensity to
-    # match.  Nothing squares d, and the amplitude path takes its own sqrt here.
-    #
-    # There is no detector mask here, unlike rec_mpi: NFP never shifts the
-    # object off its own grid, so every detector pixel is in range and W = 1.
-    #
-    # ONE SET OF DERIVATIVES COVERS BOTH.  Writing the misfit as 1/N sum g(J),
-    # with u = Re(conj(x) z), v = Re(conj(x) y) and dJ[z] = 2 K(u):
-    #
-    #   dF0[y]    = 4/N sum p v                          p = K[g'/2]
-    #   d2F0[y,z] = 4/N sum { 2 t v + p Re(conj(z) y) }  t = K[(g''/2) K u]
-    #                                 (+ 4/N sum p Re(conj(x) w))
-    #
-    #                g               g'/2 (_pw)        g''/2 (_cw factor)
-    #   intensity    (J - d)^2       J - d              1
-    #   amplitude    (a - s)^2       (a - s)/(2a)       s/(4 a^3)
-    #
-    # The amplitude row divides by a and a^3 -- which is why this misfit was
-    # dropped in the first place -- so both denominators are floored at
-    # _AMP_FLOOR; F0 itself stays exact.  The intensity row divides by nothing
-    # and needs no floor.  g''/2 >= 0 for both, so the t term is a genuine
-    # square in the quadratic form and all the indefiniteness is in p, which is
-    # proportional to the residual and vanishes at the solution.  Both Hessian
-    # terms are manifestly symmetric in y,z.  The Hessian needs TWO nested
-    # convolutions; it is not a substitution into a pointwise kernel.
-    #
-    # err is NOT comparable across the two models (amplitude is ~4x smaller with
-    # flat-field-normalised data), and neither is it comparable with runs made
-    # before the move to intensity.
+    # err is NOT comparable across the two models (amplitude is ~4x smaller
+    # with flat-field-normalised data), nor with runs made before intensity.
 
     # Floor on the model amplitude a = sqrt(K|x|^2) in the amplitude model's two
     # denominators; see the same constant in rec_mpi.Rec.
@@ -785,12 +736,10 @@ class RecNFP:
         return [y11, y22]
 
     ####### F3: (prb, proj, pos) → (prb, S_pos(proj))
-    # coeff(x32) is cached within a chunk; callers (gradients_cascade / hessian_cascade
-    # closures) MUST invoke cl_shift.coeff_cache_reset() at chunk boundaries since
-    # id(arr) values are reused once an earlier array is GC'd.
-    #
-    # m comes from cl_shift.unit_mag: NFP never magnifies, and the operator-owned
-    # buffer lets ShiftFFT skip the device sync its magnification test would cost.
+    # coeff(x32) is cached within a chunk, so callers MUST call
+    # cl_shift.coeff_cache_reset() at chunk boundaries: id(arr) is reused once
+    # an earlier array is GC'd.  m is cl_shift.unit_mag -- NFP never magnifies,
+    # and the owned buffer lets ShiftFFT skip its magnification device sync.
 
     def _tiled_coeff(self, psi, n):
         """Cached coeff(psi) broadcast to [n, ...] for the per-theta shift kernels."""
@@ -826,11 +775,10 @@ class RecNFP:
         cy = self._tiled_coeff(y32, n)
         cz = self._tiled_coeff(z32, n)
         m = self.cl_shift.unit_mag(n)
-        # Coefficients passed CROSSED: the fused kernel contracts each
-        # coefficient with the shift in its own slot, so the mixed second
-        # differential needs c_z against dr_y and c_y against dr_z. See the
-        # slot-pairing note in Shift.d2curlySc; d2F_dF1 above does the same
-        # crossing for the bilinear a*b. Same as Rec.d2F_dF3 in rec_mpi.py.
+        # Coefficients passed CROSSED -- c_z against dr_y and c_y against
+        # dr_z -- because the fused kernel contracts each coefficient with the
+        # shift in its own slot.  See the slot-pairing note in
+        # Shift.d2curlySc; same as Rec.d2F_dF3 in rec_mpi.py.
         y22 = self.cl_shift.d2curlySc(c, x33, m, cz, y33, cy, z33)
         if w32 is not None:
             cw = self._tiled_coeff(w32, n)

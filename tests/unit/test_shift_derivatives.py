@@ -37,7 +37,20 @@ HS = np.array([1.6e-1, 8e-2, 4e-2, 2e-2])
 # ~10x eps*scale).  order() drops points at or under it rather than fitting
 # through the flat tail.
 FLOOR = 50 * float(np.finfo('float32').eps)
+# (my, mx).  The anisotropic pairs exercise a y/x magnification split that
+# nothing else in the repo ever fills, so without them the per-axis
+# kernel indexing (mag[2t+0] y against mag[2t+1] x) is untested and a y/x
+# transposition would pass everything.  1.4 rather than 1.5: NPSI/N = 1.5 is
+# the boundary where the read runs off the grid.
+MAGS = ((1.0, 1.0), (1.21, 1.21), (1.0, 1.4), (1.4, 1.0))
 rng = np.random.default_rng(11)
+
+
+def mag(mv):
+    """[NT, 2] magnification from an (my, mx) pair."""
+    m = cp.empty((NT, 2), dtype='float32')
+    m[:, 0], m[:, 1] = mv
+    return m
 
 
 def band_limited(shape, cut=0.01):
@@ -90,8 +103,8 @@ def test_dcurlySc_and_d2curlySc():
     """Derivatives in (c, r) at fixed m, both operators, both paths."""
     c, c1, c2, r, dr1, dr2, _, _, z = setup()
     for lab, op in ops():
-        for mv in (1.0, 1.21):
-            m = cp.full((NT, 2), mv, dtype='float32')
+        for mv in MAGS:
+            m = mag(mv)
             # curlySc, not curlyS: these variants take COEFFICIENTS, and
             # curlyS would apply Shift's B-spline prefilter on top.
             f0 = op.curlySc(c, r, m)
@@ -108,8 +121,8 @@ def test_dcurlySmc_and_d2curlySmc():
     """Derivatives in (c, r, m) -- the magnification direction as well."""
     c, c1, c2, r, dr1, dr2, dm1, dm2, z = setup()
     for lab, op in ops():
-        for mv in (1.0, 1.21):
-            m = cp.full((NT, 2), mv, dtype='float32')
+        for mv in MAGS:
+            m = mag(mv)
             f0 = op.curlySc(c, r, m)
             scale = float(cp.abs(f0).max())
             g = op.dcurlySmc(c, r, m, c1, dr1, dm1)
@@ -124,8 +137,8 @@ def test_adjoints():
     """<d(...), g> == <c1, out1> + <dr, out2_r> (+ <dm, out2_m>)."""
     c, c1, c2, r, dr1, _, dm1, _, z = setup()
     for lab, op in ops():
-        for mv in (1.0, 1.21):
-            m = cp.full((NT, 2), mv, dtype='float32')
+        for mv in MAGS:
+            m = mag(mv)
             g = cp.asarray((rng.standard_normal((NT, N, N))
                             + 1j * rng.standard_normal((NT, N, N))).astype('complex64'))
 
@@ -152,8 +165,8 @@ def test_fft_matches_cubic_on_derivatives():
     # 'c' is B-spline COEFFICIENTS for Shift and the FIELD for ShiftFFT
     # (whose coeff is the identity), so Shift gets the prefiltered input.
     ca, c1a, c2a = a.coeff(c), a.coeff(c1), a.coeff(c2)
-    for mv in (1.0, 1.21):
-        m = cp.full((NT, 2), mv, dtype='float32')
+    for mv in MAGS:
+        m = mag(mv)
         for nm, fa, fb in (
                 ('dcurlySc',
                  lambda o: o.dcurlySc(ca, r, m, c1a, dr1),

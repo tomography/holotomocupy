@@ -1,26 +1,20 @@
 """Read back what ESRF's own pipeline recorded about a scan.
 
-Peter's drop for a scan is spread over two directories -- `<pfile>_1_/` holds
-the EDFs and the beamline's own files, `<pfile>_/` holds his octave pipeline's
-outputs and a `naburec/` -- and both of them state, in passing, numbers we
-would otherwise have to retype: the rotation axis he reconstructed on, and the
-binning of the grid his shift files are fitted on.
+A drop is spread over `<pfile>_1_/` (EDFs and beamline files) and `<pfile>_/`
+(the octave pipeline's outputs and a `naburec/`), and both state in passing
+numbers we would otherwise retype: the rotation axis and the binning of the
+grid the shift files are fitted on.
 
-Retyping those is how they go stale.  `<pfile>_rec_.par`'s
-ROTATION_AXIS_POSITION was 73.7 px out of date on AtomiumS1_HT and ~15 px out
-on ctxl_FT; the `naburec/*.conf` next to it was right both times.  So every
-function here reads, reports and returns -- **nothing here changes a
-reconstruction**.  `steps15.py` logs what these return and warns when it
-disagrees with the config, and the config value is what is actually used.  The
-one exception is `find_drop_file`, which locates a file we then read.
+Retyping is how they go stale -- `<pfile>_rec_.par`'s ROTATION_AXIS_POSITION
+was 73.7 px out on AtomiumS1_HT and ~15 px on ctxl_FT, where the `naburec`
+conf beside it was right both times.  So everything here reads, reports and
+returns: **nothing changes a reconstruction**.  steps15 logs these and warns
+on a disagreement, but uses the config value.  `find_drop_file` is the one
+exception, since it locates a file we then read.
 
-Units: every `*_pixelsize` / `pixelsize_m` in this module is **metres**, to
-match `voxelsize` in steps15.py.  ESRF's `.info` files are in microns and are
-converted on read; the `.mat` files are already in metres.
-
-Nothing here raises on a missing or malformed file: a drop that has not landed
-yet, or has landed one level too deep, returns None and a note.  That is the
-normal case for a scan ESRF has not processed.
+Units are **metres** throughout, to match steps15's `voxelsize`; `.info`
+files are microns and are converted on read.  Nothing raises on a missing or
+malformed file -- the normal case for an unprocessed scan is None and a note.
 """
 
 import glob

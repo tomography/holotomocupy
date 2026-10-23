@@ -78,9 +78,6 @@ if [ "${HEALTHCHECK:-1}" = "1" ]; then
     echo "Running on ${NNODES} healthy nodes  TOTAL_NUM_RANKS=${NTOTRANKS}"
 fi
 
-echo "=== preflight START $(date) ==="
-python "${SCRIPT_DIR}/preflight.py" "${SCRIPT_DIR}/config_steps15.conf" || exit $?
-
 # All three estimators run inside step 3 and cache to <path_out>/measured/.
 # Delete motion_measured.npy to force a re-measure; the rhapp cache is then
 # rejected as stale on purpose, because it was measured against the old drift.

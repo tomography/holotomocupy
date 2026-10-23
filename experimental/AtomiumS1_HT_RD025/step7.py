@@ -11,9 +11,15 @@ only rank 0 writes.  The answer does not depend on the rank count.
 
 Takes the step-6 checkpoint, re-projects a slab of it, and searches for the
 per-angle shift that minimises the entropy of the FBP.  Writes
-`correct_correct3D_extra.txt` NEXT TO THE CONFIG (--out overrides), which is
-exactly where step 6 looks for it; step 6 adds it to the positions it reads,
-so the next run is a step-6 rerun and nothing else.
+`correct_correct3D_extra.txt` next to the config, or into --out, which is what
+polaris_run.sh uses so a later round cannot overwrite an earlier one.
+
+STEPS15 APPLIES IT, NOT STEP 6.  Name the file in `correct3d_extra_files` in a
+steps15 config and step 3 sums it into cshifts_final, so step 4's binned data,
+step 4b's measured axis and step 5's Paganin+FBP seed volume all see it -- not
+just step 6's forward model, where it used to go.  Applying it costs a steps15
+rerun from start_step=3.  The list is summed, and this script only ever
+measures what is LEFT OVER, so refinement rounds must be named together.
 """
 import argparse
 import glob
@@ -50,6 +56,14 @@ def parse():
                    help='extra x/y binning LEVEL on top of the checkpoint, '
                         'factor 2**bin as everywhere else: 0 = none (default), '
                         '1 = 2x2, 2 = 4x4')
+    p.add_argument('--support', type=float, default=1.0,
+                   help='score a centred cylinder of this fraction of the '
+                        'full radius (default 1.0 = the whole field of view). '
+                        'Shrink it to keep a container wall out of the metric')
+    p.add_argument('--zpad', type=int, default=1,
+                   help='shift inside a buffer this many times taller in z and '
+                        'crop back, so the circular z wrap lands in the padding '
+                        'instead of folding the slab onto itself (1 = off)')
     p.add_argument('--deg', type=int, default=9, help='Legendre degree')
     p.add_argument('--maxfev', type=int, default=400,
                    help='Nelder-Mead budget PER degree')
@@ -89,21 +103,17 @@ def latest_checkpoint(path_out, want):
     return found[-1], int(os.path.basename(found[-1])[11:15])
 
 
-def read_slab(ckpt, nb, nbz, nslice):
-    """A centred z slab of obj_re, binned nbz in z and nb in x/y.
-
-    nbz = nb*tomo_upsample makes the search grid isotropic: the object's z
-    voxel is one projection-plane pixel while x/y is tomo_upsample of them.
-    """
+def read_slab(ckpt, nb, nslice):
+    """A centred z slab of obj_re, binned nb on all three axes."""
     with h5py.File(ckpt, 'r') as f:
         ds = f['obj_re']
         nzobj, nobj = ds.shape[0], ds.shape[1]
         ny = nobj // nb
-        nz = min(nslice, nzobj // nbz)
-        z0 = (nzobj // nbz - nz) // 2
+        nz = min(nslice, nzobj // nb)
+        z0 = (nzobj // nb - nz) // 2
         out = np.empty((nz, ny, ny), dtype='float32')
         for i in range(nz):
-            raw = np.asarray(ds[(z0 + i) * nbz:(z0 + i + 1) * nbz,
+            raw = np.asarray(ds[(z0 + i) * nb:(z0 + i + 1) * nb,
                                 :ny * nb, :ny * nb], dtype='float32')
             out[i] = raw.mean(axis=0).reshape(ny, nb, ny, nb).mean(axis=(1, 3))
     return out
@@ -133,17 +143,15 @@ def main():
         os.makedirs(a.out, exist_ok=True)
 
     ckpt, it = latest_checkpoint(cfg.path_out, a.iter)
-    up = cfg.tomo_upsample
     # The ladder shares path_out, so the newest checkpoint is not necessarily
     # at this config's bin.  Take the grid from the checkpoint itself.
     nzck, nck = checkpoint_shape(ckpt)[:2]
     # No implicit downsampling: the search grid IS the checkpoint grid unless
-    # --bin asks otherwise.  nbz keeps it isotropic -- the object's z voxel is
-    # one projection-plane pixel while x/y is tomo_upsample of them.
+    # --bin asks otherwise.  The object voxel is cubic, so the same binning
+    # serves all three axes.
     nb = 2 ** max(0, a.bin)
     n = nck // nb
-    nbz = nb * up
-    nz = min(a.nslice, nzck // nbz)
+    nz = min(a.nslice, nzck // nb)
     if size > nz:
         raise SystemExit(f'{size} ranks for {nz} z slices; run with fewer')
     # Size Tomo by THIS RANK's chunk, not by the whole slab: RT zero-pads a
@@ -153,11 +161,11 @@ def main():
     nzc = min(a.zchunk or (zhi - zlo), zhi - zlo)
 
     # One search pixel in the units of Peter's file.  The projection plane at
-    # bin 0 is nobj*2**bin*tomo_upsample raw detector px wide and the search
-    # grid covers the same field of view; correct3d_bin is the binning the
-    # file itself is written in.
+    # bin 0 is nobj*2**bin raw detector px wide and the search grid covers
+    # the same field of view; correct3d_bin is the binning the file itself is
+    # written in.
     nobj0 = cfg.nobj * 2**cfg.bin
-    raw_per_px = nobj0 * up / n
+    raw_per_px = nobj0 / n
     scale = raw_per_px / cfg.correct3d_bin
 
     with h5py.File(cfg.in_file, 'r') as f:
@@ -169,12 +177,17 @@ def main():
     theta_deg, theta = scan_theta(cfg.in_file, a.ntheta)
 
     log(f'config   {a.config}')
-    log(f'  object {cfg.nzobj} x {cfg.nobj}^2 at bin {cfg.bin}, '
-        f'tomo_upsample {up}  ({nobj0} x/y at bin 0)')
+    log(f'  object {cfg.nzobj} x {cfg.nobj}^2 at bin {cfg.bin}  '
+        f'({nobj0} x/y at bin 0)')
     log(f'  ckpt   {ckpt}  (iteration {it}, {nzck} x {nck}^2)')
     log(f'search   {a.ntheta} of {ntheta_scan} angles, grid {n} '
-        f'(bin {nb} in x/y, {nbz} in z), {nz} slices, '
+        f'(bin {nb}), {nz} slices, '
         f'{nzc} per chunk, degree {a.deg}')
+    log(f'support  cylinder of radius {a.support:g} * {n/2:g} = '
+        f'{a.support * n / 2:g} px; sets BOTH the scored voxels and the '
+        f'histogram range')
+    log(f'zpad     z shift buffer {a.zpad}x = {nz * a.zpad} slices'
+        f'{"" if a.zpad == 1 else ", cropped back to " + str(nz)}')
     log(f'ranks    {size} over {nz} z slices ({zhi - zlo} on rank 0); the '
         f'sinogram and the shift are replicated, the FBP is not')
     log(f'angles   {theta_deg[0]:.4f}..{theta_deg[-1]:.4f} deg from '
@@ -185,12 +198,12 @@ def main():
         return
 
     t0 = time.time()
-    obj = read_slab(ckpt, nb, nbz, a.nslice)
+    obj = read_slab(ckpt, nb, a.nslice)
     log(f'read     {obj.shape} in {time.time()-t0:.1f} s')
 
     cl = Tomo(n, nzc, theta, -1.0)                 # sized by the CHUNK
-    sh = ShiftFourier(nz, n)                       # the shift is global in z
-    sel = cylinder_mask(n, nzc)
+    sh = ShiftFourier(nz, n, zpad=a.zpad)          # the shift is global in z
+    sel = cylinder_mask(n, nzc, a.support)
     t0 = time.time()
     d = project_chunked(cl, obj, nzc)
     cp.cuda.Stream.null.synchronize()
@@ -228,7 +241,9 @@ def main():
 
     if rank != 0:
         return
-    tag = os.path.join(a.out, f'step7_it{it}_n{n}_th{a.ntheta}_nz{nz}')
+    sup = '' if a.support == 1.0 else f'_s{round(a.support * 100):03d}'
+    sup += '' if a.zpad == 1 else f'_zp{a.zpad}'
+    tag = os.path.join(a.out, f'step7_it{it}_n{n}_th{a.ntheta}_nz{nz}{sup}')
     np.savetxt(f'{tag}_shifts.csv', np.column_stack([theta_deg, s]),
                delimiter=',', header='theta_deg,sy,sx', comments='')
     np.savetxt(f'{tag}_trace.csv', np.array(fc.trace), delimiter=',',

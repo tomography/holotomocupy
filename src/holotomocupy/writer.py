@@ -165,7 +165,8 @@ class Writer:
             logger.info(f"Writer: vertical-slice TIFF saved → {vert_path}")
 
         if pos_init is not None:
-            self._save_pos_errors_plot(vars['pos'] - pos_init, i)
+            self._save_pos_errors_plot(
+                self._cpu(vars['pos'] - pos_init), i)
 
         if shrink is not None and shrink_init is not None:
             self._save_shrink_plot(shrink, shrink_init, i, shrink_gt=shrink_gt)

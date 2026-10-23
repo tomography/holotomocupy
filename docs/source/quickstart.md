@@ -48,3 +48,28 @@ every plane but the first, so `fft` takes the chirp-z (Bluestein) path on
 nearly every call: 7–30× slower and 8–16× the scratch memory. Near-field
 ptychography is single-distance, *m* = 1, a plain phase ramp, where `fft` is
 cheap and its exactness helps the position gradient.
+
+## Choosing `upsample_type`: nearest or cubic
+
+A different interpolation, on a different occasion: when step 6 resumes at a
+finer binning (`start_iter > 0`), the coarse checkpoint has to be stretched
+onto the finer grid.
+
+* **`nearest`** — `np.repeat` in x/y and a nearest index map in z. The
+  historical behaviour and the default, so every existing ladder keeps running
+  exactly as before.
+* **`cubic`** — a 4-tap Catmull-Rom on all three axes. The seed is a smooth
+  interpolant instead of blocks of duplicated voxels, so the first iterations
+  after a bin change do not have to spend themselves undoing a staircase.
+
+Both land on the *same* pixel grid, the area convention where coarse sample
+*c* covers fine samples 2*c* and 2*c*+1. That is not cosmetic: positions are
+carried across a bin change by a bare multiplication, with no half-pixel
+offset, so an interpolant on any other grid would slide the object half a fine
+pixel against its own positions.
+
+`fft` is deliberately **not** offered here. The object's z axis is distributed
+across ranks, and a Fourier upsample is global along its axis: it would need
+either the whole source column resident on every rank (~17 GB at a 2560³
+object) or a pencil-decomposed transpose. Cubic's taps are local, so z costs
+one extra slice below and two above, read straight from the shared file.

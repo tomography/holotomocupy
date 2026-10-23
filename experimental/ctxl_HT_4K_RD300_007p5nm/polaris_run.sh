@@ -1,36 +1,23 @@
 #!/bin/bash
 #PBS -A 17445
-#PBS -l select=2:system=polaris
+#PBS -l select=24:system=polaris
 #PBS -l place=scatter
 #PBS -l filesystems=home:eagle
-#PBS -l walltime=18:00:00
-#PBS -q preemptable
-#PBS -N ctxl0075
+#PBS -l walltime=2:50:00
+#PBS -q prod
+#PBS -N cx75p00b
 #PBS -j oe
 # ===========================================================================
-# ctxl cortex tissue, 4-distance HT, +-300 px random displacement, 7.5 nm
-# voxels -- ESRF ID16A 2026-08-29..31, proposal ihls3888.
-# THE WHOLE PIPELINE IN ONE JOB:
+# ctxl HT, the BINNED arm: bin 2 then bin 1 only, no bin 0.
 #
 #     qsub polaris_run.sh
 #
-# tomo_upsample=2: the object x/y grid is half the projection plane
-# (632/1264/2528 against 1264/2528/5056), writing ..._rec6_u2.
-#
-# Steps 1-5 are NOT affected by tomo_upsample -- step 5 writes its Paganin+FBP
-# init on the projection grid, and Reader.read_obj averages it 2x2 in x/y when
-# a step-6 config asks for tomo_upsample=2.  So steps15 need not be re-run and
-# its line below is commented out; uncomment it only for a sample that has
-# never been preprocessed.
-#
-# To run only part of it -- steps 1-5 already done, or resuming after a
-# preemption -- COMMENT OUT the mpiexec lines at the bottom that you do not
-# want.  Each line ends in `|| exit $?` so a failed stage stops the job
-# instead of letting the next level seed itself from a checkpoint that was
-# never written.
-#
-# What each stage does, the rotation-centre sweep to run before the ladder,
-# how to resume, walltime and disk: see README.md, "Running it on Polaris".
+# The output volume is 2528 voxels across at 15 nm, not 5056 at 7.5 nm.  Both
+# levels run from scratch into <pfile>_rec6_binned; nothing is shared with the
+# full ladder.  Each mpiexec ends in `|| exit $?` so a failed level stops the
+# job.  ~3.3 h against a 2:50 walltime, so one submission gets through bin 2
+# and most of bin 1 -- resubmit with the bin-2 line commented out and bin 1's
+# start_iter lowered to the last checkpoint that landed.
 # ===========================================================================
 
 # --- user configuration ---
@@ -84,22 +71,11 @@ if [ "${HEALTHCHECK:-1}" = "1" ]; then
     echo "Running on ${NNODES} healthy nodes  TOTAL_NUM_RANKS=${NTOTRANKS}"
 fi
 
-# --- the pipeline; comment out a line to skip that stage ---------------------
+# --- the two levels; comment out a line to skip one --------------------------
 
-# EDF->HDF5, preprocess, shifts, binned data, Paganin+FBP for bins 2,1,0
-# echo "=== steps15 START $(date) ==="
-# mpiexec ${HOSTOPT} -n ${NTOTRANKS} --ppn ${NRANKS} --depth=${NDEPTH} --cpu-bind depth --env OMP_NUM_THREADS=${NTHREADS} "${SCRIPT_DIR}/set_affinity_gpu_polaris.sh" python "${SCRIPT_DIR}/steps15.py" "${SCRIPT_DIR}/config_steps15.conf" || exit $?
-
-# bin 2: 4x4  n=1024   (iteration range: start_iter/niter in the config)
 echo "=== bin2 START $(date) ==="
 mpiexec ${HOSTOPT} -n ${NTOTRANKS} --ppn ${NRANKS} --depth=${NDEPTH} --cpu-bind depth --env OMP_NUM_THREADS=${NTHREADS} "${SCRIPT_DIR}/set_affinity_gpu_polaris.sh" python "${SCRIPT_DIR}/step6.py" "${SCRIPT_DIR}/config_step6_bin2.conf" || exit $?
-
-# bin 1: 2x2  n=2048   resumes from the checkpoint the bin-2 run left
 echo "=== bin1 START $(date) ==="
 mpiexec ${HOSTOPT} -n ${NTOTRANKS} --ppn ${NRANKS} --depth=${NDEPTH} --cpu-bind depth --env OMP_NUM_THREADS=${NTHREADS} "${SCRIPT_DIR}/set_affinity_gpu_polaris.sh" python "${SCRIPT_DIR}/step6.py" "${SCRIPT_DIR}/config_step6_bin1.conf" || exit $?
 
-# bin 0: 1x1  n=4096   resumes from the checkpoint the bin-1 run left
-echo "=== bin0 START $(date) ==="
-mpiexec ${HOSTOPT} -n ${NTOTRANKS} --ppn ${NRANKS} --depth=${NDEPTH} --cpu-bind depth --env OMP_NUM_THREADS=${NTHREADS} "${SCRIPT_DIR}/set_affinity_gpu_polaris.sh" python "${SCRIPT_DIR}/step6.py" "${SCRIPT_DIR}/config_step6_bin0.conf" || exit $?
-
-echo "=== ALL STAGES DONE $(date) ==="
+echo "=== BINNED ARM DONE $(date) ==="

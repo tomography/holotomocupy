@@ -1,45 +1,12 @@
 """Rotation axis from opposed pairs of PHASE-RETRIEVED projections.
 
-WHY NOT RAW FRAMES.  The axis is a mirror symmetry: projection(theta) and
-projection(theta+180) are reflections of each other about the axis column, so
-correlating one against the mirrored other gives twice the offset.  That is
-true of the PHASE.  It is not true of an ID16A hologram: at 4.5 nm the frames
-are dominated by Fresnel fringes, which belong to the propagation geometry and
-not to the object, so they do not mirror.  Correlating raw frames correlates
-fringe against mirrored fringe.  Measured on AtomiumS1 FT: the mirror test on
-stitched frames landed 0.35 px from ESRF's nabu value (+10.39 vs +10.74), while
-focus/entropy on reconstructions was 7-12 px out.
+Phase, not raw frames: an ID16A hologram is dominated by Fresnel fringes, which
+belong to the propagation geometry and do not mirror, so correlating raw frames
+correlates fringe against mirrored fringe.  On AtomiumS1 FT this landed 0.35 px
+from ESRF's nabu value (+10.39 vs +10.74); focus/entropy was 7-12 px out.
 
-WHERE IT SITS.  Step 4b: after step 4, before step 5's Paganin.  It needs both
-halves -- step 4's amplitude-corrected pdata{k}_0, and step 5's stitch -- so it
-runs a copy of step 5's `_stitch` at bin 0 followed by step 5's multiPaganin,
-on just the handful of angles the pairs need (2*pairs out of ntheta).
-
-NO CIRCULARITY, and nothing to undo in step 4.  The axis is a single constant
-added to the horizontal column of EVERY plane and EVERY angle, so it slides the
-stitched object sideways without changing how the planes register against each
-other.  Step 4 stitched with whatever cshifts_final held; this measures what is
-LEFT OVER after those same shifts, which is the correction, and step 5 reads
-cshifts_final again.  Step 4's own output is detector-space and uses the shifts
-only for slowly-varying amplitude matching, so it does not need redoing.
-
-IDEMPOTENT BY CONSTRUCTION.  Because it measures a residual, a second run over
-already-corrected shifts measures ~0 and adds ~0.  That is why step 4b caches
-nothing: skipping on a cached value, or re-adding one, are the two ways to
-double-count the axis, and measuring the residual every time does neither.
-
-180-DEGREE SCANS.  AtomiumS1 is 0..179.955 deg, so a pair (j, ntheta-1-j) is
-opposed only near j=0; by j=2 it is 0.2 deg short.  A residual rotation
-decorrelates the pair, it does not translate it, so this costs peak height and
-not accuracy -- but it is why `pairs` stays small and why dtheta is logged.
-
-THE DRIFT IS STILL IN HERE.  Opposed pairs live at the two ends of the scan, so
-the full sample drift separates them; no phase retrieval changes that.  What
-saves it is that the drift is ~114 raw px VERTICAL and ~0 horizontal, and the
-peak's horizontal lag is read AT the measured vertical lag.  The drift costs
-overlap, not bias.  `max_dy` is a sanity bound on that vertical lag, nothing
-more; the dy spread is logged unconditionally so a run that only just passes is
-visible.
+It measures a RESIDUAL -- what is left after cshifts_final -- so it is
+idempotent, which is why step 4b caches nothing.  See the README.
 """
 
 import h5py
@@ -50,25 +17,17 @@ from holotomocupy.shift import Shift
 
 from estimate_center import phase_corr, peak
 
-# Re-measure once with the axis folded in, so the residual is in the same log
-# rather than only in the next run's.  Costs a second pass over 2*pairs angles.
+# Re-measure with the axis folded in, so the residual lands in the same log.
 VERIFY = True
 
-
-# ---------------------------------------------------------------------------
-# bin-0 stitch + Paganin for one angle
-# ---------------------------------------------------------------------------
 
 def build_phase_fn(fpath, ref, shifts, shrink_nd, n, nobj, ndist,
                    norm_magnifications, distances, wavelength, voxelsize,
                    delta_beta, alpha=0.01):
     """get_phase(j) -> [nobj, nobj] float32: step 5's bin-0 stitch, then Paganin.
 
-    `ref` is pref_0 and the data read is pdata{k}_0, both written by step 4, so
-    this sees exactly what step 5 will see at bin 0.  Kept as a copy of step 5's
-    `_stitch` rather than shared with it: `_stitch` is closed over a bin level's
-    worth of local state inside step 5's loop, and hoisting it out to serve a
-    diagnostic would put a refactor of the production path in the way.
+    A copy of step 5's `_stitch`, not a shared call: `_stitch` is closed over a
+    bin level's local state inside step 5's loop.
     """
     npad = n // 16
     r = np.array(shifts, dtype='float32')
@@ -167,22 +126,16 @@ def build_phase_fn(fpath, ref, shifts, shrink_nd, n, nobj, ndist,
     return get_phase
 
 
-# ---------------------------------------------------------------------------
-# the measurement
-# ---------------------------------------------------------------------------
-
 def measure_axis(get_phase, ntheta, nobj, theta=None, pairs=3, bands=3,
                  crop=None, max_dy=200.0, log=print):
     """Axis offset, in object px, from `pairs` opposed pairs of phase images.
 
-    Returns a dict; writes nothing.  'center' is in the units
-    rotation_center_shift has always been in, so it can be added straight to
-    cshifts_final[..., 1].
+    Returns a dict; writes nothing.  'center' is in rotation_center_shift's
+    units, so it adds straight to cshifts_final[..., 1].
     """
     crop = int(crop or nobj // 2) // 2 * 2
-    # Symmetric about the grid centre, so lo + hi == nobj and the mirror centre
-    # of the crop is the mirror centre of the full grid -- that is what lets the
-    # raw lag be halved below without a crop-dependent correction.
+    # Symmetric, so the crop's mirror centre is the full grid's: that is what
+    # lets the raw lag be halved below without a crop-dependent correction.
     lo, hi = (nobj - crop) // 2, (nobj + crop) // 2
     edges = np.linspace(0, crop, bands + 1, dtype=int)
     rows, prof_sh = [], []
@@ -198,9 +151,8 @@ def measure_axis(get_phase, ntheta, nobj, theta=None, pairs=3, bands=3,
         a = a - np.median(a)
         b = b - np.median(b)
 
-        # 1-D profile match as a second opinion: phase correlation whitens, and
-        # a whitened 2-D surface can lock onto a static component (see the
-        # proj_bin trap).  Collapsing to a row profile keeps the amplitudes.
+        # Second opinion: phase correlation whitens, and a whitened 2-D surface
+        # can lock onto a static component.  A row profile keeps the amplitudes.
         pa, pb = a.mean(axis=0), b.mean(axis=0)
         pa, pb = pa - pa.mean(), pb - pb.mean()
         cc1 = np.real(np.fft.ifft(np.fft.fft(pa) * np.conj(np.fft.fft(pb))))
@@ -211,8 +163,7 @@ def measure_axis(get_phase, ntheta, nobj, theta=None, pairs=3, bands=3,
         for ib in range(bands):
             r0, r1 = edges[ib], edges[ib + 1]
             dr, t, pk = peak(phase_corr(a[r0:r1], b[r0:r1]))
-            # ::-1 on an even-length axis maps x -> N-1-x, so the mirror centre
-            # is (N-1)/2: hence (t - 1)/2 and not t/2.
+            # ::-1 maps x -> N-1-x, so the mirror centre is (N-1)/2: (t-1)/2.
             shift = (t - 1) / 2
             rows.append(dict(j=j, k=kk, band=ib, dtheta=dth, dy=dr, t=t,
                              peak=pk, shift=shift))
@@ -228,11 +179,10 @@ def measure_axis(get_phase, ntheta, nobj, theta=None, pairs=3, bands=3,
     if keep.sum() < 3:
         raise SystemExit(
             f'estimate_axis_paganin: only {keep.sum()} of {len(sh)} estimates '
-            f'have |dy| <= {max_dy}.  dy carries the slow sample drift, which '
-            f'is not undone here -- opposed frames sit at opposite ends of the '
-            f'scan.  If the spread above is merely larger than max_dy, raise '
-            f'it; a vertical lag far beyond the drift you expect means the '
-            f'pairs are not correlating at all, and no threshold fixes that.')
+            f'have |dy| <= {max_dy}.  dy carries the sample drift between the '
+            f'two ends of the scan.  If the spread above is merely larger than '
+            f'max_dy, raise it; a lag far beyond the drift you expect means '
+            f'the pairs are not correlating at all.')
     med = np.median(sh[keep])
     mad = np.median(np.abs(sh[keep] - med))
     keep &= np.abs(sh - med) <= max(3 * 1.4826 * mad, 2.0)

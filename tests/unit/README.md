@@ -1,7 +1,7 @@
 # unit — is the installation sound, and are the operators right?
 
 ```bash
-./run.sh                 # everything: 106 checks, ~1 min on one GPU
+./run.sh                 # everything: 177 checks, ~2 min on one GPU
 ./run.sh operators       # one file
 NP=4 ./run.sh mpi        # the MPI part on 4 ranks
 ```

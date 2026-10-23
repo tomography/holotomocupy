@@ -79,9 +79,6 @@ if [ "${HEALTHCHECK:-1}" = "1" ]; then
     echo "Running on ${NNODES} healthy nodes  TOTAL_NUM_RANKS=${NTOTRANKS}"
 fi
 
-echo "=== preflight START $(date) ==="
-python "${SCRIPT_DIR}/preflight.py" "${SCRIPT_DIR}/config_steps15.conf" || exit $?
-
 # --- STAGE 1: the pipeline proper ----------------------------------------
 # Step 3 measures rhapp and the rotation axis itself, by importing
 # estimate_rhapp and estimate_center -- they are parts of steps15, not stages

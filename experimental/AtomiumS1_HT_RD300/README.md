@@ -561,10 +561,11 @@ grid reach exceeding `nobj/2` at every distance (by 367 / 653 / 1127 / 1790 px)
 `psf_sigma` is one Gaussian on detector **intensity**, applied after the
 modulus inside the data misfit, in **binned detector pixels** — a detector
 function, so it is the same at every distance and scales with the binning,
-not with z. It ships as `0.0` everywhere: the PSF sweep that used to live in
-this folder is gone, and only the psf = 0 arms remain. `src/holotomocupy/psf.py`
-and `tests/psf/` keep the capability working; set `psf_sigma` in a config to
-use it again.
+not with z. The ladder configs ship it as `0.0`; the only arm that turns it on
+is the bin-0 pair [`config_step6_psf12_bin0.conf`](config_step6_psf12_bin0.conf)
+and its continuation, at `psf_sigma=1.2`, which branches off the baseline's
+`checkpoint_1280.h5` into its own `_rec6_paper_psf12` tree.
+`src/holotomocupy/psf.py` and `tests/psf/` keep the capability working.
 
 ## Step 7 — refining the per-angle drift
 
@@ -593,12 +594,19 @@ and costs four times as much per evaluation. `--ntheta` overrides it. The
 output file still carries a row for every angle in the scan, because the fit
 is a polynomial and is evaluated back onto the full grid.
 
-It writes `correct_correct3D_extra.txt` into this directory, in Peter's layout
-and binned pixels. Step 6 adds it to the positions it reads
-(`correct3d_extra=1` in `config_step6_*.conf`), so the next reconstruction is
-a **step-6 rerun** — steps15 is not involved and `cshifts_final` does not
-change. `correct3d_extra=0` ignores the file without deleting it, which is how
-the with/without pair gets reconstructed.
+It writes `correct_correct3D_extra.txt`, in Peter's layout and binned pixels,
+into whatever `--out` names — `drift_round1/` in `polaris_run.sh`, so a re-fit
+cannot overwrite the round it was measured from.
+
+**steps15 applies it, not step 6.** The steps15 re-run names the file in
+`correct3d_extra_files` and step 3 adds it to `cshifts_final` as a fifth shift
+term, so the binned data, the step-4b axis and the step-5 Paganin+FBP seed
+volume are all rebuilt on top of it. Step 6 used to add it to the positions in
+its forward model instead, which left every one of those consumers working
+from drift-blurred projections; `Reader.read_correct3d_extra` and the
+`correct3d_extra` config key are gone, so that path cannot be taken by
+accident. Reconstructing the with/without pair now means running steps15 with
+and without the file named, into different `path_out` trees.
 
 **What it cannot tell you.** The volume it re-projects was reconstructed with
 the current shifts, so part of the answer is the metric's own bias rather than
@@ -621,38 +629,50 @@ aborts the job if it fails — so a missing shift file costs seconds, not a
 node-hour. It is one literal `mpiexec` line per stage; comment out what you do
 not want.
 
-### The two-pass ladder
+### The two-pass ladder, with a steps15 re-run in the middle
 
 ```
 PASS 1   steps15
          step6  config_step6_bin2_nopos.conf   iter    0 -> 1024
          step6  config_step6_bin1_nopos.conf   iter 1024 -> 1280
 STEP 7   step7  config_step6_bin1_nopos.conf   --iter 1280 --bin 1
-         -> correct_correct3D_extra.txt, next to the configs
-PASS 2   step6  config_step6_bin2.conf         iter    0 -> 1024   <- applies it
+         -> drift_round1/correct_correct3D_extra.txt
+         steps15 config_steps15_extra1.conf    start_step=3
+         -> the drift is now IN cshifts_final, and so in steps 4, 4b and 5
+PASS 2   step6  config_step6_bin2.conf         iter    0 -> 1024   <- drift-corrected
          step6  config_step6_bin1.conf         iter 1024 -> 1280
          step6  config_step6_bin0.conf         iter 1280 -> 1536
 ```
 
 `_nopos` is pass 1's own set of configs, differing from pass 2's in exactly
-three keys: the third `rho` component — the position direction — is **0, so
-positions are frozen**; `correct3d_extra=0`; and `path_out` is
-`*_rec6_paper_nopos` rather than `*_rec6_paper`. Pass 1 therefore produces a
-volume whose drift has *not* been refined away, which is what step 7 needs in
-order to measure it; the two trees do not collide.
+two keys: the third `rho` component — the position direction — is **0, so
+positions are frozen**; and `path_out` is `*_rec6_paper_nopos` rather than
+`*_rec6_paper`. Pass 1 therefore produces a volume whose drift has *not* been
+refined away, which is what step 7 needs in order to measure it; the two trees
+do not collide.
 
-Step 7's per-angle drift is only read at **bin 2** — the one rung with
-`start_iter=0`, where `Reader.read_pos` adds it to `cshifts_final`. bin 1 and
-bin 0 inherit it through the checkpoint; re-adding would double count.
+**The drift goes in at step 3, not step 6.** The steps15 re-run between the
+passes folds it into `cshifts_final`, so step 4's binned data, step 4b's
+measured axis and step 5's Paganin+FBP seed volume all see it. `start_step=3`
+skips only the EDF conversion, which has not changed; nothing is cached, so
+step 4b re-measures the axis against the new shifts, which is what you want —
+it measures a residual. Pass 2 then runs the whole ladder on corrected data
+with the positions free, re-seeding at bin 2 because `find_latest_checkpoint`
+returns `None` whenever `start_iter=0`.
 
-**Re-submitting a finished run silently loses work.** On a second submission
-`correct_correct3D_extra.txt` already exists, so pass 1 applies it; step 7 then
-re-measures from an already-corrected volume and **overwrites** the file with
-the residual. Step 6 *adds* the file rather than accumulating, so the original
-correction is lost, not doubled — worse than the first run, and nothing errors.
-`polaris_run.sh` refuses to start pass 1 when the file is present. After a
-mid-pass-2 preemption, moving the file aside is the **wrong** answer: comment
-out pass 1 and step 7 and resubmit pass 2 alone.
+**Re-submitting is safe now, and a second round has to be asked for.** Step 7
+writes into `drift_round1/` and step 3 **sums** whatever
+`correct3d_extra_files` names, so a re-run cannot overwrite a correction with
+its own residual the way the old single-file scheme could; the guard that
+refused to start when the file was present is gone with it. What a straight
+re-submission does do is refit on top of the correction already in the data,
+since pass 1 reads `cshifts_final` as it stands. That is a second round: to
+make it deliberate, point step 7 at `drift_round2/` and name **both** files in
+`correct3d_extra_files` — which is what
+[`config_steps15_extra2.conf`](config_steps15_extra2.conf) is for. Naming
+round 2 alone would throw round 1 away. The FT directories run two rounds by
+design, see
+[`../AtomiumS1_FT_RD000/polaris_run.sh`](../AtomiumS1_FT_RD000/polaris_run.sh).
 
 **Resume is manual.** `find_latest_checkpoint` globs
 `checkpoint_*{start_iter:04}.h5` and returns `None` when `start_iter == 0`, so
@@ -660,6 +680,42 @@ it finds the checkpoint you *name*, not the newest on disk. After a preemption:
 `ls {path_out}/checkpoints/`, set `start_iter` to the highest `checkpoint_NNNN`,
 comment out the finished `mpiexec` lines, resubmit. The same keying is what
 makes the deliberate bin2→bin1→bin0 handoff work, so it is not a bug to fix.
+
+### Carrying bin 0 on to 5000 — two arms, 48 nodes, 3 h a submission
+
+The ladder above stops at iteration 1536. Both bin-0 arms — baseline
+`psf_sigma=0` and `psf_sigma=1.2` — carry on from there to 5000 on their own
+one-line job scripts, which write to the same two `path_out` trees and can be
+queued together:
+
+```bash
+qsub polaris_run_cont_psf00.sh   # config_step6_bin0_cont.conf        -> _rec6_paper
+qsub polaris_run_cont_psf12.sh   # config_step6_psf12_bin0_cont.conf  -> _rec6_paper_psf12
+```
+
+**It does not fit in one job, and `start_iter` is the handle.** At 24 nodes a
+bin-0 iteration cost ~31 s (`conv_bin0.csv`: ~1000 s per 32 iterations), so 48
+nodes should be ~16 s and a 3 h job does roughly 600 of the 3464 iterations —
+about six submissions per arm. After each one, `ls {path_out}/checkpoints/`,
+set `start_iter` in that arm's `_cont.conf` to the highest `checkpoint_NNNN`,
+resubmit. Same manual resume as everywhere else here: `find_latest_checkpoint`
+globs `checkpoint_*{start_iter:04}.h5` and finds the checkpoint you *name*.
+
+**`checkpoint_step` is 250, not 32, and 250 divides 5000.** A bin-0 checkpoint
+is 550 GB and nothing prunes them, so the ladder's cadence of 32 would write
+108 of them over 1536 → 5000 — 59 PB per arm. At 250 it is 14 writes, 7.7 TB
+per arm if every one is kept, 2–3 per job. **Delete the superseded ones
+between submissions**: only the checkpoint the next `start_iter` names has to
+survive, which holds the live footprint at ~1.1 TB per arm. The divisibility
+is not cosmetic — step 6 writes only when `i % checkpoint_step == 0` and has
+no final flush, so a target that is not a multiple of the cadence throws away
+its own last state.
+
+**48 nodes routes to `medium`, not `small`.** `prod`'s `small` route caps at 24
+nodes and 3 h; `medium` is 25–99 nodes and allows **6 h**, so doubling the
+walltime here would halve the number of submissions. `max_queued` is 10 per
+project per route queue, counted separately from any 24-node jobs already
+sitting in `small`.
 
 ### `preemptable` is the only queue these fit, and all seven can start at once
 
@@ -697,12 +753,15 @@ and a bin-0 one is 550 GB, so the margin goes quickly once a run gets that far.
 | [`esrf_layout.py`](esrf_layout.py) | filenames + geometry; this scan resolves as **`ewoks`** — geometry from the NXtomo, frames from the EDFs, because the virtual sources do not resolve |
 | [`config_steps15.conf`](config_steps15.conf) | steps 1–5 |
 | [`config_step6_bin{2,1,0}.conf`](config_step6_bin2.conf) | the BH ladder, pass 2 |
-| [`config_step6_bin{2,1}_nopos.conf`](config_step6_bin2_nopos.conf) | the same, pass 1: positions frozen, `correct3d_extra=0`, own `path_out` |
+| [`config_step6_bin{2,1}_nopos.conf`](config_step6_bin2_nopos.conf) | the same, pass 1: positions frozen (`rho[2]=0`), own `path_out` |
+| [`config_step6_psf12_bin0.conf`](config_step6_psf12_bin0.conf) | the `psf_sigma=1.2` arm, bin 0 only, 1280 → 1536, own `path_out` |
+| [`config_step6_bin0_cont.conf`](config_step6_bin0_cont.conf) | baseline bin 0 carried on, 1536 → 5000, `checkpoint_step=250` |
+| [`config_step6_psf12_bin0_cont.conf`](config_step6_psf12_bin0_cont.conf) | the same for the `psf_sigma=1.2` arm |
 | [`polaris_run.sh`](polaris_run.sh) | PBS job, one literal `mpiexec` line per stage |
-| [`preflight.py`](preflight.py) | runs first in the job; fails it on a half-copied scan. Reads **no frames** — see `check_frames_nonzero.py` |
+| [`polaris_run_cont_psf{00,12}.sh`](polaris_run_cont_psf00.sh) | one stage each: the bin-0 continuation, 48 nodes, 3 h |
 | [`steps15.py`](steps15.py) | steps 1–5 driver |
 | [`step6.py`](step6.py) | BH reconstruction driver |
-| [`step7.py`](step7.py) | per-angle drift from a finished volume → `correct_correct3D_extra.txt` |
+| [`step7.py`](step7.py) | per-angle drift from a finished volume → `drift_round1/correct_correct3D_extra.txt` |
 | [`estimate_rhapp.py`](estimate_rhapp.py) | the rhapp offset, per plane (validated: corr 0.875–0.998 vs `rhapp.mat`) |
 | [`estimate_center.py`](estimate_center.py) | rotation centre from opposed projections |
 | [`estimate_axis_paganin.py`](estimate_axis_paganin.py) | the step-4b axis, measured on bin-0 Paganin phase |

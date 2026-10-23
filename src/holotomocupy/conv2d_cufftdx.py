@@ -260,7 +260,16 @@ def precompile(nx: int, ny: int) -> None:
     can simply dlopen the already-built library when they construct their
     Conv2DCUFFTDX handles.
 
-    No-op if cuFFTDx is unavailable.
+    No-op if cuFFTDx is unavailable -- including when it cannot build THIS
+    size.  cuFFTDx rejects small grids (64x64 and below, with mathdx 25.12),
+    and Propagation already falls back to the cuPy FFT when the handle fails
+    to construct, so raising here would only turn a working fallback into a
+    crash for anyone running a small geometry.
     """
-    if cufftdx_available():
+    if not cufftdx_available():
+        return
+    try:
         _get_lib(nx, ny)
+    except Exception as e:
+        warnings.warn(f"cuFFTDx build failed for {nx}x{ny} ({type(e).__name__}). "
+                      f"Falling back to cuPy FFT.", stacklevel=2)

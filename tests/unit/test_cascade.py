@@ -51,7 +51,8 @@ HS = np.array([8e-2, 4e-2, 2e-2, 1e-2])
 rng = np.random.default_rng(5)
 
 
-def _rec(model='intensity', psf_sigma=0.0):
+def _rec(model='intensity', psf_sigma=0.0, **kw):
+    """kw passes extra Rec config keys straight through."""
     theta = np.linspace(0, np.pi, NTHETA, endpoint=False).astype('float32')
     return Rec(SimpleNamespace(
         energy=17.1, detector_pixelsize=1.4760147601476e-6 * 16,
@@ -60,7 +61,8 @@ def _rec(model='intensity', psf_sigma=0.0):
         ndist=NDIST, ntheta=NTHETA, nz=NZ, n=N, nzobj=NOBJ, nobj=NOBJ,
         mask=0.9, lam_prbfit=0, lam_laplacian=0, rho=[1, 1, 1, 1],
         niter=1, nchunk=NTHETA, checkpoint_step=-1, error_step=-1,
-        start_iter=0, model=model, psf_sigma=psf_sigma, comm=MPI.COMM_WORLD))
+        start_iter=0, model=model, psf_sigma=psf_sigma, comm=MPI.COMM_WORLD,
+        **kw))
 
 
 def _cx(shape):
@@ -72,9 +74,10 @@ class Cascade:
 
     def __init__(self, cl, j=0):
         self.cl, self.j = cl, j
+        self._pshape = (NTHETA, cl.nzobj, cl.nobj)
         # a state the model can actually be at: a random object and probe, a
         # small displacement, and a non-zero shrink so F4 is not the identity
-        self.proj = cp.asarray(_cx((NTHETA, NOBJ, NOBJ)) * 0.1)
+        self.proj = cp.asarray(_cx(self._pshape) * 0.1)
         self.prb = cp.asarray(_cx((NZ, N)) + 1.0)
         self.pos = cp.asarray((2 * (rng.random((NTHETA, 2)) - 0.5)).astype('float32'))
         self.tp = cp.asarray((1e-3 * rng.standard_normal((2, 2))).astype('float32'))
@@ -86,7 +89,7 @@ class Cascade:
 
     def direction(self, scale=1.0):
         return [cp.asarray(_cx((NZ, N))) * scale,
-                cp.asarray(_cx((NTHETA, NOBJ, NOBJ))) * 0.1 * scale,
+                cp.asarray(_cx(self._pshape)) * 0.1 * scale,
                 cp.asarray((rng.random((NTHETA, 2)) - 0.5).astype('float32')) * scale,
                 cp.asarray(rng.standard_normal((2, 2)).astype('float32')) * 1e-2 * scale]
 

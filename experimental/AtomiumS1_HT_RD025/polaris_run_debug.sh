@@ -13,13 +13,13 @@
 #     qsub polaris_run_debug.sh
 #
 # debug-scaling is capped at 1 hour and 10 nodes, which cannot carry the
-# two-pass ladder in polaris_run.sh.  This script runs preflight, steps15 and
-# then bin 2 for as long as the clock allows; bin 2 checkpoints every 32
+# two-pass ladder in polaris_run.sh.  This script runs steps15 and then
+# bin 2 for as long as the clock allows; bin 2 checkpoints every 32
 # iterations, so whatever it reaches is on disk and polaris_run.sh can be
 # submitted afterwards with the steps15 line commented out.
 #
 # What it is actually testing: the esrf_layout link-table / ewoks-fallback
-# path on a scan with no master .nx, the preflight, and step 3's two
+# path on a scan with no master .nx, and step 3's two
 # estimators -- rhapp from the frames and the rotation axis from opposed
 # pairs.  Neither is inherited from ESRF.
 #
@@ -67,9 +67,6 @@ if [ "${HEALTHCHECK:-1}" = "1" ]; then
     HOSTOPT="--hostfile ${GOOD}.run"
     echo "Running on ${NNODES} healthy nodes  TOTAL_NUM_RANKS=${NTOTRANKS}"
 fi
-
-echo "=== preflight START $(date) ==="
-python "${SCRIPT_DIR}/preflight.py" "${SCRIPT_DIR}/config_steps15.conf" || exit $?
 
 # steps15 measures rhapp and the rotation axis itself, inside step 3, caching
 # both to <path_out>/measured/.  No separate stage here: the estimators are

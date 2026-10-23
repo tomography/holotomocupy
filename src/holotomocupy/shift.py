@@ -296,17 +296,10 @@ class Shift():
 
             d2curlySc(c, r, m, c_z, dr_y, c_y, dr_z)
 
-        The unfused reference implementation writes the crossing out inside the
-        function itself -- github.com/nikitinvv/holotomocupy @ 0c098b1,
-        shift.py:175:
-
-            dT(c1, r, Deltar2) + dT(c2, r, Deltar1) + d2T(c, r, Deltar1, Deltar2)
-
-        Fusing the three launches into one moved that responsibility to the
-        call site. On the diagonal (y is z) the two orders agree, so a Taylor
-        or approximation test cannot see the difference -- only an off-diagonal
-        check does, e.g. the polarization identity
-        B(y+z, y+z) == B(y,y) + 2 B(y,z) + B(z,z).
+        The unfused reference crossed them inside the function; fusing the
+        three launches into one moved that to the call site.  On the diagonal
+        the two orders agree, so only an off-diagonal check catches a mistake
+        -- e.g. B(y+z, y+z) == B(y,y) + 2 B(y,z) + B(z,z).
         """
         ntheta = c.shape[0]
         res     = cp.empty([ntheta, self.nz, self.n], 'complex64')
@@ -323,12 +316,9 @@ class Shift():
                       self.n, self.npsi, self.nz, self.nzpsi, ntheta))
         return res
 
-    # ------------------------------------------------------------------
-    # Magnification-aware variants: same as the *c family above, but the
-    # magnification m is a differentiable input rather than a constant.
-    # Used when the shrinkage (and hence the effective demagnification) is a
-    # reconstruction variable -- see Rec.F4 in rec_mpi.py.
-    # ------------------------------------------------------------------
+    # Magnification-aware *c variants, with m a differentiable input rather
+    # than a constant -- used when shrinkage is a reconstruction variable.
+    # See Rec.F4 in rec_mpi.py.
 
     def dcurlySmc(self, c, r, m, c1, Deltar, Deltam):
         """Single-pass (c, r, m) directional derivative:

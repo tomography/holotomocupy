@@ -99,11 +99,12 @@ pairing, and all five `config_step6_*.conf` here are `0` to match.
 ## Running it
 
 ```bash
-qsub polaris_run.sh           # 2 nodes, 18 h, preemptable: the full two-pass ladder
+qsub polaris_run.sh           # 24 nodes, 3 h -- ONE of four submissions, see below
 ```
 
-The ladder, the reason there are two passes, and the re-submission hazard are
-in [`../AtomiumS1_FT_RD000/README.md`](../AtomiumS1_FT_RD000/README.md#the-two-pass-ladder)
+The eight stages, why the drift is applied at step 3, why the rounds
+accumulate, and the four-submission split are in
+[`../AtomiumS1_FT_RD000/README.md`](../AtomiumS1_FT_RD000/README.md#the-eight-stages--a-two-round-drift-loop-then-the-production-ladder)
 — they are byte-identical here.
 
 ## Differences from the FT_RD300 configs
@@ -119,4 +120,4 @@ in [`../AtomiumS1_FT_RD000/README.md`](../AtomiumS1_FT_RD000/README.md#the-two-p
 | rhapp | zero by construction at `ndist=1` |
 | motion | **none** — `motion_src=none`; step 7 owns the whole drift |
 | axis | measured at step 4b; `rotation_center_shift=0` everywhere |
-| correct3d | not a step-3 term; step 7 writes `correct_correct3D_extra.txt` and step 6 applies it |
+| correct3d | a **step-3** term: step 7 writes `drift_round{1,2}/correct_correct3D_extra.txt` and `steps15` folds it into `cshifts_final` (`correct3d_extra_files`) |

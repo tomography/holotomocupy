@@ -130,6 +130,52 @@ def find_latest_checkpoint(path_out, start_iter):
         return None
 
 
+def _cubic_taps(t):
+    """Catmull-Rom weights (cubic convolution, a = -0.5) for offsets -1..2."""
+    t2 = t * t
+    t3 = t2 * t
+    w = np.empty((4,) + t.shape, dtype='float32')
+    w[0] = 0.5 * (-t3 + 2 * t2 - t)
+    w[1] = 0.5 * (3 * t3 - 5 * t2 + 2)
+    w[2] = 0.5 * (-3 * t3 + 4 * t2 + t)
+    w[3] = 0.5 * (t3 - t2)
+    return w
+
+
+def _cubic_map(n_out, n_src, offset=0):
+    """Source taps/weights resampling n_src samples to n_out, area convention.
+
+    Output sample j sits at source coordinate (j + offset + 0.5)*n_src/n_out
+    - 0.5 -- the same grid np.repeat lands on, so an upsampled field stays
+    registered with positions, which are only scaled multiplicatively.
+    Returns UNCLIPPED integer taps (4, n_out) and weights (4, n_out).
+    """
+    u = (np.arange(n_out) + offset + 0.5) * (n_src / n_out) - 0.5
+    i = np.floor(u).astype(np.intp)
+    return i[None, :] + np.arange(-1, 3, dtype=np.intp)[:, None], \
+        _cubic_taps((u - i).astype('float32'))
+
+
+def _cubic_axis(a, axis, n_out):
+    """Resample `a` along `axis` to n_out samples with a 4-tap Catmull-Rom.
+
+    Edges replicate. Accumulates in place so peak RAM is input + output + one
+    gather temporary, rather than four weighted copies.
+    """
+    idx, w = _cubic_map(n_out, a.shape[axis])
+    idx = np.clip(idx, 0, a.shape[axis] - 1)
+    shape = list(a.shape)
+    shape[axis] = n_out
+    wshape = [1] * a.ndim
+    wshape[axis] = n_out
+    sl = [slice(None)] * a.ndim
+    out = np.zeros(shape, dtype=a.dtype)
+    for k in range(4):
+        sl[axis] = idx[k]
+        out += a[tuple(sl)] * w[k].reshape(wshape)
+    return out
+
+
 class Reader:
     """MPI-aware HDF5 reader for holotomography data.
 
@@ -151,11 +197,15 @@ class Reader:
                  st_theta, end_theta, ntheta,
                  ndist, nz, n,
                  paganin, rotation_center_shift, start_theta, bin,
-                 tomo_upsample=1, correct3d_extra=0,
-                 correct3d_extra_file='correct_correct3D_extra.txt',
-                 correct3d_bin=1):
+                 upsample_type='nearest'):
         self.in_file   = in_file
         self.comm      = comm
+        # Interpolation used when a checkpoint is resumed at a finer binning.
+        # 'nearest' (np.repeat) is the historical behaviour and the default.
+        if upsample_type not in ('nearest', 'cubic'):
+            raise ValueError(
+                f"upsample_type must be 'nearest' or 'cubic', got {upsample_type!r}")
+        self.upsample_type = upsample_type
         self.rank      = comm.Get_rank()
         self.st_obj    = st_obj
         self.end_obj   = end_obj
@@ -170,15 +220,6 @@ class Reader:
         self.paganin   = paganin
         self.rotation_center_shift = rotation_center_shift
         self.bin       = bin
-        # Step 5 is untouched by tomo_upsample: it writes its Paganin+FBP init
-        # on the PROJECTION grid, nobj*tomo_upsample wide, exactly as it always
-        # has, and both arms read the same datasets.  read_obj bins that init
-        # down to the object grid.
-        self.tomo_upsample = int(tomo_upsample)
-        # Step 7's drift refinement, added to the positions in read_pos.
-        self.correct3d_extra      = int(correct3d_extra)
-        self.correct3d_extra_file = correct3d_extra_file
-        self.correct3d_bin        = int(correct3d_bin)
 
         # Read acquisition parameters once and store as attributes
         with h5py.File(in_file, 'r', driver="mpio", comm=self.comm) as fid:
@@ -201,25 +242,15 @@ class Reader:
         if not os.path.exists(obj_file):
             obj_file = self.in_file
         logger.info(f"read object from {obj_file}")
-        # Step 5 knows nothing about tomo_upsample: its FBP init is on the
-        # PROJECTION grid, nobj*tomo_upsample wide.  Read that width and bin it
-        # down to the object grid here.  Binning is an AVERAGE, not a sum,
-        # because obj is a mean-valued quantity -- the forward model gives
-        # proj = C * mean_j(obj_j) along the ray, independent of the object
-        # grid, which is also why obj carries between bin levels unrescaled and
-        # why bin_z.py averages.  Both arms therefore read the same datasets and
-        # step 5 never has to be re-run for a change of tomo_upsample.
-        ups  = self.tomo_upsample
-        nread = self.nobj * ups                     # projection-grid width
         with h5py.File(obj_file, 'r', driver="mpio", comm=self.comm) as fid:
             obj_ds_re = fid[f'/exchange/obj_init_re{self.paganin}_{self.bin}']
             im_key = f'/exchange/obj_init_im{self.paganin}_{self.bin}'
             obj_ds_im = fid[im_key] if im_key in fid else None
             nzobj0, nobj0 = obj_ds_re.shape[:2]
-            if nread > nobj0:
+            if nobj0 < self.nobj:
                 raise ValueError(
                     f"{obj_ds_re.name} is {nobj0} wide, too small for "
-                    f"nobj={self.nobj} x tomo_upsample={ups} = {nread}")
+                    f"nobj={self.nobj}")
             if self.nzobj > nzobj0:
                 # Without this, stz goes negative and the h5py slice wraps
                 # round to the end of the dataset, handing back short or empty
@@ -229,37 +260,25 @@ class Reader:
                     f"{obj_ds_re.name} has {nzobj0} z slices, too few for "
                     f"nzobj={self.nzobj}")
             stz  = nzobj0 // 2 - self.nzobj // 2
-            stx  = nobj0  // 2 - nread // 2
-            endx = nobj0  // 2 + nread // 2
+            stx  = nobj0  // 2 - self.nobj // 2
+            endx = nobj0  // 2 + self.nobj // 2
             local_nz = self.end_obj - self.st_obj
             if out is None:
                 out = np.empty([local_nz, self.nobj, self.nobj], dtype='complex64')
-            if self.rank == 0 and ups > 1:
-                logger.info(
-                    f"obj_init [{self.nzobj}, {nread}, {nread}] -> object grid "
-                    f"[{self.nzobj}, {self.nobj}, {self.nobj}] "
-                    f"(x/y averaged {ups}x{ups}; z untouched)")
-            batch = max(1, (1 << 28) // (nread * nread * obj_ds_re.dtype.itemsize))
+            batch = max(1, (1 << 28) // (self.nobj * self.nobj
+                                         * obj_ds_re.dtype.itemsize))
             for i0 in range(0, local_nz, batch):
                 i1 = min(i0 + batch, local_nz)
                 sl = (slice(stz + self.st_obj + i0, stz + self.st_obj + i1),
                       slice(stx, endx), slice(stx, endx))
-                re = self._bin_xy(obj_ds_re[sl], ups)
+                re = obj_ds_re[sl]
                 if out.dtype == np.complex64:
                     out[i0:i1].real[:] = re
-                    out[i0:i1].imag[:] = (self._bin_xy(obj_ds_im[sl], ups)
+                    out[i0:i1].imag[:] = (obj_ds_im[sl]
                                           if obj_ds_im is not None else 0)
                 else:
                     out[i0:i1] = re
         return out
-
-    @staticmethod
-    def _bin_xy(a, ups):
-        """Average-bin the last two axes of a [nz, m*ups, m*ups] block by `ups`."""
-        if ups == 1:
-            return a
-        nz, m = a.shape[0], a.shape[1] // ups
-        return a.reshape(nz, m, ups, m, ups).mean(axis=(2, 4), dtype='float32')
 
     def read_pos(self, out=None):
         """Read initial positions for this rank's theta-slice into out.
@@ -284,40 +303,8 @@ class Reader:
         scale = np.float32(1.0 / 2**self.bin)
         out *= scale
         out[..., 1] += np.float32(self.rotation_center_shift * scale)
-        extra = self.read_correct3d_extra()
-        if extra is not None:
-            out += cp.array(extra) if isinstance(out, cp.ndarray) else extra
+        # After rotation_center_shift: it is in detector px too.
         return out
-
-    def read_correct3d_extra(self):
-        """Step 7's per-angle refinement as [ndist, local_ntheta, 2], or None.
-
-        Peter's layout -- columns (horizontal, vertical), one row per scan
-        angle plus the 180 deg repeat -- and his binned pixels, so the file
-        scales by correct3d_bin exactly as correct_correct3D.txt does.  A
-        path is resolved by config.py against the config's own directory.
-        """
-        if not self.correct3d_extra:
-            return None
-        path = self.correct3d_extra_file
-        if not os.path.exists(path):
-            if self.rank == 0:
-                logger.info(f'correct3D extra: no {os.path.abspath(path)}, '
-                            f'positions unchanged')
-            return None
-        raw = np.loadtxt(path)
-        idx = self.ids[self.st_theta:self.end_theta]
-        if raw.shape[0] <= idx.max():
-            raise ValueError(f'{path}: {raw.shape[0]} rows, need more than '
-                             f'{idx.max()} for this scan')
-        scale = np.float32(self.correct3d_bin / 2**self.bin)
-        s = raw[idx, ::-1].astype('float32') * scale          # (y, x), this bin
-        if self.rank == 0:
-            logger.info(f'correct3D extra: {os.path.abspath(path)}, '
-                        f'{raw.shape[0]} rows, x{self.correct3d_bin} -> bin '
-                        f'{self.bin} px:  y ptp {np.ptp(s[:, 0]):.4f}  '
-                        f'x ptp {np.ptp(s[:, 1]):.4f}')
-        return np.ascontiguousarray(np.broadcast_to(s, (self.ndist,) + s.shape))
 
     def read_shrink(self, out=None):
         """Read [ndist, local_ntheta, 2] shrink for this rank's theta-slice.
@@ -430,39 +417,33 @@ class Reader:
 
         Scale is inferred automatically from checkpoint n vs self.n.
 
-        prb  : upsampled in y and x by scale (repeat).
-        obj  : upsampled in x and y by scale (repeat); z mapped by nearest-neighbour.
+        Interpolation follows self.upsample_type:
+          'nearest' — prb and obj x/y by np.repeat, obj z by a nearest index map.
+          'cubic'   — 4-tap Catmull-Rom on all three axes, same pixel grid.
+        obj z is the only distributed axis; under 'cubic' its taps can fall in
+        a neighbour rank's range, so the HDF5 read is widened to cover them.
+        Being an mpio read of the global dataset, that needs no MPI exchange.
+
+        prb  : upsampled in y and x by scale.
+        obj  : upsampled in x and y by scale; z remapped to the finer grid.
         pos  : multiplied by scale (pixel coords scale with resolution).
         tp   : (ndist, 2, 2) shrinkage parameters (A, B), NOT scaled by binning --
                shrink is a unitless ratio. A checkpoint written before shrinkage
                became a variable has no /tp, in which case out_tp is left alone
                and rank 0 logs a warning.
-
-        NOTE the step-7 correction is applied ONCE, by read_pos, at the level
-        that starts fresh (start_iter=0 -- find_latest_checkpoint returns None
-        there whatever is on disk).  Levels that resume inherit it through the
-        checkpoint's /pos, so it must not be added again here or it would
-        double count.  The log line below records which case this is, because
-        the failure mode it replaces -- a rerun that silently changed nothing
-        -- is invisible otherwise.
         """
-        if self.correct3d_extra and os.path.exists(self.correct3d_extra_file):
-            if self.rank == 0:
-                logger.info(
-                    f'correct3D extra: {os.path.abspath(self.correct3d_extra_file)} '
-                    f'not re-applied at this level -- resuming, so the '
-                    f'checkpoint\'s positions already carry it IF the ladder '
-                    f'was started fresh after step 7.  Only a start_iter=0 '
-                    f'level reads it from cshifts_final.')
-
         # --- infer scale and probe on rank 0, broadcast ---
         prb_np = np.empty((self.ndist, self.nz, self.n), dtype='complex64')
         if self.rank == 0:
             with h5py.File(path, 'r') as f:
                 scale = self.n // f['prb_abs'].shape[-1]
                 prb_raw = (f['prb_abs'][:] * np.exp(1j * f['prb_phase'][:])).astype('complex64')
-            for axis in [2, 1]:
-                prb_raw = np.repeat(prb_raw, scale, axis=axis)
+            if self.upsample_type == 'nearest':
+                for axis in [2, 1]:
+                    prb_raw = np.repeat(prb_raw, scale, axis=axis)
+            else:
+                prb_raw = _cubic_axis(prb_raw, 2, self.n)
+                prb_raw = _cubic_axis(prb_raw, 1, self.nz)
             prb_np[:] = prb_raw
             del prb_raw
 
@@ -489,14 +470,9 @@ class Reader:
             ds_im   = f['obj_im']
             nzobj0  = ds_re.shape[0]
             nobj0   = ds_re.shape[1]
-            # `scale` above is the DETECTOR scale, inferred from the probe, and
-            # stays right for prb and pos.  The object's z and x/y scales are
-            # read from the object dataset instead, because with tomo_upsample
-            # they can differ from it and from each other: going bin 1 -> bin 0
-            # at tomo_upsample 2 the probe doubles and the object's z doubles,
-            # but its x/y grid is already at the target width and must not be
-            # repeated.  On every ladder without tomo_upsample all three are
-            # equal and this is exactly what the single `scale` did.
+            # `scale` above is the DETECTOR scale, inferred from the probe.
+            # The object's z and x/y scales are read from its own dataset, so a
+            # resume whose object is already at the target width is not scaled.
             scale_z  = max(1, self.nzobj // nzobj0)
             scale_xy = max(1, self.nobj  // nobj0)
             st_src  = self.st_obj  // scale_z
@@ -513,35 +489,60 @@ class Reader:
             if out_obj is None:
                 out_obj = np.empty((n0, self.nobj, self.nobj), dtype='complex64')
 
-            # Target ~256 MB per batch (complex64 = 8 B worst case)
-            z_batch = max(1, (1 << 28) // (nobj0 * nobj0 * 8))
+            # Target ~256 MB per batch (complex64 = 8 B worst case).  Cubic
+            # needs one more full-size temporary than repeat, so halve it.
+            cubic   = self.upsample_type == 'cubic'
+            z_batch = max(1, (1 << (27 if cubic else 28)) // (nobj0 * nobj0 * 8))
 
             for i0 in range(0, n0, z_batch):
-                i1     = min(i0 + z_batch, n0)
-                src_i0 = int(i0 * nz_src / n0)
-                src_i1 = min(int((i1 - 1) * nz_src / n0) + 1, nz_src)
-                nz_b   = src_i1 - src_i0
+                i1 = min(i0 + z_batch, n0)
+                if cubic:
+                    # Taps in GLOBAL dataset indices: st_obj need not be a
+                    # multiple of scale_z, and the stencil legitimately reaches
+                    # into the neighbouring rank's slices.  Widen the read to
+                    # whatever the taps touch -- mpio serves them from the file.
+                    idx_z, w_z = _cubic_map(self.nzobj, nzobj0, offset=self.st_obj + i0)
+                    idx_z, w_z = idx_z[:, :i1 - i0], w_z[:, :i1 - i0]
+                    rd0   = int(np.clip(idx_z.min(), 0, nzobj0 - 1))
+                    rd1   = int(np.clip(idx_z.max(), 0, nzobj0 - 1)) + 1
+                    idx_z = np.clip(idx_z, 0, nzobj0 - 1) - rd0
+                else:
+                    src_i0 = int(i0 * nz_src / n0)
+                    src_i1 = min(int((i1 - 1) * nz_src / n0) + 1, nz_src)
+                    rd0, rd1 = st_src + src_i0, st_src + src_i1
+                nz_b = rd1 - rd0
 
                 # Read directly into a complex64 buffer via .real/.imag views
                 blk = np.zeros((nz_b, nobj0, nobj0), dtype='complex64')
-                _re = ds_re[st_src + src_i0:st_src + src_i1].astype('float32')
+                _re = ds_re[rd0:rd1].astype('float32')
                 blk.real[:] = _re; del _re
                 if ds_im is not None:
-                    _im = ds_im[st_src + src_i0:st_src + src_i1].astype('float32')
+                    _im = ds_im[rd0:rd1].astype('float32')
                     blk.imag[:] = _im; del _im
 
                 if scale_xy > 1:
-                    for axis in [2, 1]:
-                        blk = np.repeat(blk, scale_xy, axis=axis)
+                    if cubic:
+                        blk = _cubic_axis(blk, 2, self.nobj)
+                        blk = _cubic_axis(blk, 1, self.nobj)
+                    else:
+                        for axis in [2, 1]:
+                            blk = np.repeat(blk, scale_xy, axis=axis)
 
-                idx_local = np.clip(
-                    (np.arange(i0, i1) * nz_src / n0).astype(np.intp), 0, nz_src - 1
-                ) - src_i0
-
-                if out_obj.dtype == np.complex64:
-                    out_obj[i0:i1] = blk[idx_local]
+                if cubic:
+                    sub = np.zeros((i1 - i0,) + blk.shape[1:], dtype='complex64')
+                    for k in range(4):
+                        sub += blk[idx_z[k]] * w_z[k][:, None, None]
+                    out_obj[i0:i1] = sub if out_obj.dtype == np.complex64 else sub.real
+                    del sub
                 else:
-                    out_obj[i0:i1] = blk[idx_local].real
+                    idx_local = np.clip(
+                        (np.arange(i0, i1) * nz_src / n0).astype(np.intp), 0, nz_src - 1
+                    ) - src_i0
+
+                    if out_obj.dtype == np.complex64:
+                        out_obj[i0:i1] = blk[idx_local]
+                    else:
+                        out_obj[i0:i1] = blk[idx_local].real
                 del blk
 
             # --- pos: scale pixel coordinates up ---

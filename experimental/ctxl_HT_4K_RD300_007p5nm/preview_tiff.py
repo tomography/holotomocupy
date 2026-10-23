@@ -5,8 +5,8 @@
                            --out .../checkpoints_tiff_binned
 
 These are the same two cuts Writer makes during a run (writer.py), so a
-checkpoint produced outside the solver -- by bin_z.py, say -- can be given the
-same preview pair without re-running anything:
+checkpoint produced outside the solver can be given the same preview pair
+without re-running anything:
 
     <stem>_obj_re.tiff       (ny, nx)   horizontal, z = nz // 2
     <stem>_obj_re_vert.tiff  (nz, nx)   vertical,   y = ny // 2, through the axis

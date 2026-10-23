@@ -143,26 +143,46 @@ import os
 import re
 CONF = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                     "..", "..", "experimental")
-# The sweep that used to live here is gone -- every shipped config runs
-# psf_sigma=0 -- so what is left to check is exactly that: no config carries a
-# blur by accident, and none carries the retired psf_fwhm key.
-bad, seen = [], 0
+# psf_sigma is in BINNED detector px, so a ladder must halve it at each level
+# or the same physical spot is modelled at three different widths.  Typing the
+# bin-0 number into a bin-1 config is the easy mistake, and only the shipped
+# files can catch it.  Families are keyed on the name with the bin level cut
+# out, so psf12 / psf12_int / p0 / _cont are each checked on their own.
+fams, seen = {}, 0
 for scan in sorted(os.listdir(CONF)):
     d = os.path.join(CONF, scan)
     if not os.path.isdir(d):
         continue
     for fn in sorted(os.listdir(d)):
-        if not re.match(r"config_step[06].*\.conf$", fn):
+        m = re.match(r"(config_step6.*?)bin(\d)(.*)\.conf$", fn)
+        if not m:
             continue
         txt = open(os.path.join(d, fn)).read()
         v = re.search(r"^psf_sigma=([-\d.eE+]+)", txt, re.M)
         if v is None:
             continue                       # the key is optional, 0 by default
         seen += 1
-        if float(v.group(1)) != 0.0:
-            bad.append(f"{scan}/{fn}: {v.group(1)}")
-check("every shipped config runs psf_sigma=0", not bad,
-      f"{seen} config(s) carry the key" + ("" if not bad else "; " + "; ".join(bad)))
+        fams.setdefault((scan, m.group(1), m.group(3)), []).append(
+            (fn, int(m.group(2)), float(v.group(1))))
+
+bad = []
+for (scan, pre, post), rows in sorted(fams.items()):
+    at_bin0 = {fn: s * 2**b for fn, b, s in rows}
+    if len(set(round(x, 9) for x in at_bin0.values())) > 1:
+        bad.append(f"{scan}/{pre}bin*{post}: " +
+                   ", ".join(f"{fn}->{x:g}" for fn, x in at_bin0.items()))
+check("a psf ladder halves psf_sigma at each bin level", not bad,
+      f"{seen} config(s) carry the key in {len(fams)} ladder(s)"
+      + ("" if not bad else "; unbinned-equivalent disagrees: " + "; ".join(bad)))
+
+# psf_fwhm was the old spelling; config.py would silently ignore it.
+stale = [f"{scan}/{fn}"
+         for scan in sorted(os.listdir(CONF))
+         if os.path.isdir(os.path.join(CONF, scan))
+         for fn in sorted(os.listdir(os.path.join(CONF, scan)))
+         if re.match(r"config_step[06].*\.conf$", fn)
+         and re.search(r"^psf_fwhm=", open(os.path.join(CONF, scan, fn)).read(), re.M)]
+check("no config carries the retired psf_fwhm key", not stale, "; ".join(stale))
 
 
 print()

@@ -84,14 +84,18 @@ class ShiftFourier:
     unrotated: a phase there cannot survive the .real and would cost the norm.
     """
 
-    def __init__(self, nz, nd, chunk=128):
-        fy = cp.fft.fftfreq(nz).astype('float32')
+    def __init__(self, nz, nd, chunk=128, zpad=1):
+        nzp = nz * max(1, int(zpad))
+        fy = cp.fft.fftfreq(nzp).astype('float32')
         fx = cp.fft.fftfreq(nd).astype('float32')
-        if nz % 2 == 0:
-            fy[nz // 2] = 0.0
+        if nzp % 2 == 0:
+            fy[nzp // 2] = 0.0
         if nd % 2 == 0:
             fx[nd // 2] = 0.0
         self.fy, self.fx, self.chunk = fy[:, None], fx[None, :], chunk
+        # zpad > 1 shifts inside a taller buffer and crops back, so the z wrap
+        # lands in the padding instead of folding the slab top onto its bottom
+        self.nz, self.nzp, self.z0 = nz, nzp, (nzp - nz) // 2
 
     def __call__(self, p, s):
         s = np.asarray(s, dtype='float32')
@@ -99,14 +103,20 @@ class ShiftFourier:
             return p            # "no correction" stays bit-for-bit the input
         sy, sx = cp.asarray(s[:, 0]), cp.asarray(s[:, 1])
         out = cp.empty_like(p)
+        nz, nzp, z0 = self.nz, self.nzp, self.z0
+        pw = ((0, 0), (z0, nzp - nz - z0), (0, 0))
         for a in range(0, p.shape[0], self.chunk):
             b = min(a + self.chunk, p.shape[0])
+            # 'edge' and not zeros: a slab boundary is sample, not air, and a
+            # step to zero would ring back into the cropped window
+            q = p[a:b] if nzp == nz else cp.pad(p[a:b], pw, mode='edge')
             ang = (-2.0 * np.pi) * (self.fy[None] * sy[a:b, None, None]
                                     + self.fx[None] * sx[a:b, None, None])
             E = cp.empty(ang.shape, dtype='complex64')
             cp.cos(ang, out=E.real)
             cp.sin(ang, out=E.imag)
-            out[a:b] = cp.fft.ifft2(cp.fft.fft2(p[a:b]) * E).real
+            r = cp.fft.ifft2(cp.fft.fft2(q) * E).real
+            out[a:b] = r if nzp == nz else r[:, z0:z0 + nz]
         return out
 
 
@@ -134,10 +144,18 @@ def entropy(u, sel, lo, hi, nbins=NBINS):
     return entropy_of_hist(hist_of(u, sel, lo, hi, nbins))
 
 
-def cylinder_mask(n, nz):
-    """[nz, n, n] bool: the inscribed cylinder, the only region worth scoring."""
+def cylinder_mask(n, nz, frac=1.0):
+    """[nz, n, n] bool: a centred cylinder of radius `frac` * n/2.
+
+    `frac` < 1 is the support.  It matters twice, because the same mask sets
+    the histogram range in `grey_range` and selects the scored voxels in
+    `hist_of`: a high-contrast container wall just inside the field of view
+    stretches `lo, hi` so that the sample itself lands in a handful of the 256
+    bins, and the entropy stops being able to see it.
+    """
     yy, xx = np.mgrid[0:n, 0:n] - (n - 1) / 2.0
-    return cp.broadcast_to(cp.asarray(np.sqrt(yy**2 + xx**2) < n / 2), (nz, n, n))
+    r = frac * n / 2
+    return cp.broadcast_to(cp.asarray(np.sqrt(yy**2 + xx**2) < r), (nz, n, n))
 
 
 def z_split(nz, rank, size):

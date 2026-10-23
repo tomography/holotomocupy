@@ -11,25 +11,17 @@ from .utils import redot, logger
 TILE    = 64
 SUBSIZE = 2048
 
-
 class Tomo:
     """Functionality for Radon transforms and exp"""
 
-    def __init__(self, n, nz, theta, mask_r, nd=None):
+    def __init__(self, n, nz, theta, mask_r):
         """Usfft parameters.
 
-        `nd` is the detector width, `n` (default) or `2*n` -- twice as finely
-        sampled over the same field of view.  The Fourier step stays 1/n either
-        way, so the sinogram values are unchanged and R/RT stay an adjoint pair.
-
-        Detector bins falling outside the padded FFT's square, which only exist
-        once nd > n, are skipped and read back as zero: the object's spectrum is
-        that square, so the sinogram is the band-limited interpolation of the
-        coarse one.  Letting them wrap instead gives line artifacts.
+        The detector is `n` wide, the same field of view and pitch as the
+        object grid, so the Fourier step is 1/n.
         """
-        nd = n if nd is None else int(nd)
-        if nd not in (n, 2 * n):
-            raise ValueError(f"nd must be n={n} or 2n={2*n}, got {nd}")
+        if n % 2:
+            raise ValueError(f"n must be even, got {n}")
         eps = 1e-3  # accuracy of usfft
         mu = -math.log(eps) / (2 * n * n)
         m  = math.ceil(2 * n / math.pi * math.sqrt(-mu * math.log(eps) + (mu * n) ** 2 / 4))
@@ -39,10 +31,10 @@ class Tomo:
         dx, dy = cp.meshgrid(t, t)
         phi = cp.exp((mu * (n * n) * (dx * dx + dy * dy)).astype("float32")) * (1 - n % 4)
 
-        # (+1,-1) sign arrays for fftshift-via-multiply
-        c1dfftshift = (1 - 2 * ((cp.arange(1, nd + 1) % 2))).astype("int8")
+        # (+1,-1) sign arrays for fftshift-via-multiply, 2-D and 1-D.
         c2dtmp      = (1 - 2 * ((cp.arange(1, 2 * n + 1) % 2))).astype("int8")
         c2dfftshift = cp.outer(c2dtmp, c2dtmp)
+        c1fftshift  = (1 - 2 * ((cp.arange(1, n + 1) % 2))).astype("int8")
 
         mua = cp.array([mu], dtype="float32")
 
@@ -52,7 +44,6 @@ class Tomo:
         self._fft_plans = {}
 
         self.n      = n
-        self.nd     = nd
         self.ntheta = len(theta)
         self.theta  = cp.array(theta.astype("float32"))
 
@@ -70,11 +61,12 @@ class Tomo:
 
         self.mask = mask
         phi *= cp.array(mask / (n * np.sqrt(n * self.ntheta)))
-        self.pars = m, mua, phi, c1dfftshift, c2dfftshift
+        self.pars = m, mua, phi, c2dfftshift
+        self._c1 = c1fftshift
         self._buf_fde = cp.empty([nz, 2 * n, 2 * n], dtype="complex64")
 
         self._nz       = nz
-        self._buf_sino = cp.zeros([self.ntheta, nz, nd], dtype="complex64")
+        self._buf_sino = cp.zeros([self.ntheta, nz, n], dtype="complex64")
         self._plan_2d  = cufft.get_fft_plan(self._buf_fde,  axes=(-2, -1), value_type='C2C')
         self._plan_1d  = cufft.get_fft_plan(self._buf_sino, axes=(-1,),    value_type='C2C')
 
@@ -86,22 +78,16 @@ class Tomo:
         """Sample lists per tile of the padded grid, for the binned scatter.
 
         Each sample is listed in every tile its 2m+1 stencil touches, so a
-        block can clip to its own tile and write nothing outside it.  theta and
-        the detector grid are fixed for a `Tomo`'s lifetime, so this is built
-        once and amortised over every RT.
-
-        Counting first and placing second recomputes the geometry instead of
-        keeping the pairs: one global sort would need 3.0 GB against 276 MB of
-        output, and the geometry kernel is only a few flops per sample.
+        block can clip to its own tile.  Built once per `Tomo` and amortised
+        over every RT; counting before placing avoids a 3.0 GB global sort.
         """
-        n, nd, twon = self.n, self.nd, 2 * self.n
-        m, subsize  = self.pars[0], SUBSIZE
+        n, twon    = self.n, 2 * self.n
+        m, subsize = self.pars[0], SUBSIZE
         span = 2 * m + 1
-        # b need not divide 2n -- the last row and column are just narrower --
-        # but every tile must be at least a stencil wide, or a stencil could
+        # Every tile must be at least a stencil wide, or a stencil could
         # straddle three tiles and sample_tiles only records four corners.
-        # Skip b+1 divisible by 32: that is the shared row stride, and a
-        # multiple of 32 puts every row on the same bank (20% on RT at n=2500).
+        # Skip b+1 divisible by 32: that row stride puts every shared-memory
+        # row on the same bank (20% on RT at n=2500).
         b = next((t for t in range(min(TILE, twon - 1), span - 1, -1)
                   if (twon % t == 0 or twon % t >= span) and (t + 1) % 32), 0)
         if b < span:
@@ -109,46 +95,44 @@ class Tomo:
                 f"RT: no tile <= {TILE} fits n={n} (2n={twon}, stencil {span})")
         ntx   = -(-twon // b)             # ceil: the last tile may be partial
         ntile = ntx * ntx
-        grid  = lambda na: (math.ceil(nd / 32), math.ceil(na / 32), 1)
+        grid  = lambda na: (math.ceil(n / 32), math.ceil(na / 32), 1)
         # Chunked over angles so the transient 4-per-sample candidate array
-        # stays bounded; everything below is O(chunk), not O(ntheta).
-        chunk = max(1, 2097152 // nd)
+        # stays bounded.
+        chunk = max(1, 2097152 // n)
         spans = [(a0, min(chunk, self.ntheta - a0))
                  for a0 in range(0, self.ntheta, chunk)]
 
         # Pass 1: how many (sample, tile) pairs land in each tile.
         counts = cp.zeros(ntile, dtype='int64')
         for a0, na in spans:
-            out = cp.empty(na * nd * 4, dtype='int32')
+            out = cp.empty(na * n * 4, dtype='int32')
             sample_tiles_kernel(grid(na), (32, 32, 1),
-                                (out, self.theta, m, n, nd, a0, na, b, ntx))
+                                (out, self.theta, m, n, a0, na, b, ntx))
             counts += cp.bincount(out[out >= 0], minlength=ntile)
             del out
 
-        # Pass 2: place each pair at its final offset.  Runs come out ordered
-        # by sample index, which keeps the scatter kernel's reads of g
-        # coalesced; ordering by detector bin instead measured 0.89x -> 0.82x.
+        # Pass 2: place each pair at its final offset, ordered by sample index
+        # to keep the scatter kernel's reads of g coalesced.
         offs = cp.concatenate((cp.zeros(1, 'int64'), cp.cumsum(counts)))
         bin_samples = cp.empty(int(offs[-1]), dtype='int32')
         cursor = offs[:-1].copy()
         for a0, na in spans:
-            out = cp.empty(na * nd * 4, dtype='int32')
+            out = cp.empty(na * n * 4, dtype='int32')
             sample_tiles_kernel(grid(na), (32, 32, 1),
-                                (out, self.theta, m, n, nd, a0, na, b, ntx))
+                                (out, self.theta, m, n, a0, na, b, ntx))
             keep = out >= 0
             tid  = out[keep]
-            sid  = cp.repeat(cp.arange(a0 * nd, (a0 + na) * nd, dtype='int32'),
+            sid  = cp.repeat(cp.arange(a0 * n, (a0 + na) * n, dtype='int32'),
                              4)[keep]
             del out, keep
             # Radix sort, so it is stable: the four slots of one sample keep
-            # their order and the runs come out ordered by sample index.
+            # their order.
             order = cp.argsort(tid)
             tid_s = tid[order]
             cnt   = cp.bincount(tid, minlength=ntile)
             del tid
-            # Element i of the sorted chunk sits at chunk-local offset
-            # i - local[t] within tile t, hence at global offset
-            # i + (cursor[t] - local[t]).  One gather, no second sort.
+            # Chunk-local offset i - local[t] within tile t, so the global one
+            # is i + (cursor[t] - local[t]): one gather, no second sort.
             local = cp.cumsum(cnt) - cnt
             dest  = cp.arange(tid_s.size, dtype='int64') + (cursor - local)[tid_s]
             bin_samples[dest] = sid[order]
@@ -156,8 +140,8 @@ class Tomo:
             del order, tid_s, cnt, local, dest, sid
 
         # Pass 3: polar density goes as 1/r, so central tiles hold ~100x what
-        # rim tiles do.  Bins longer than `subsize` are cut into subproblems
-        # that combine through global atomics, or the GPU waits on a few tiles.
+        # rim tiles do.  Split long bins into subproblems that combine through
+        # global atomics, or the GPU waits on a few tiles.
         counts = cp.asnumpy(counts).astype('int64')
         start  = np.concatenate(([0], np.cumsum(counts)))
         nsubs  = -(-counts // subsize)                     # ceil, 0 when empty
@@ -192,13 +176,13 @@ class Tomo:
                 f"{z['nsub']} subproblems "
                 f"({100 * float(cp.mean(z['atomic'])):.0f}% combining), "
                 f"index {mb:.0f} MB, duplication "
-                f"{c.sum() / (self.ntheta * self.nd):.2f}x")
+                f"{c.sum() / (self.ntheta * self.n):.2f}x")
 
     def R(self, obj):
         """Radon transform"""
         nz = obj.shape[0]
         n  = self.n
-        m, mua, phi, c1dfftshift, c2dfftshift = self.pars
+        m, mua, phi, c2dfftshift = self.pars
 
         # STEP0: fill full fde buffer, zero-padding extra z-slices
         self._buf_fde.fill(0)
@@ -212,21 +196,19 @@ class Tomo:
         # No memset needed: the gather kernel starts each thread from g0 = 0 and
         # *assigns* g[g_ind], covering every element of _buf_sino.
         gather_kernel(
-            (math.ceil(self.nd / 32), math.ceil(self.ntheta / 32), self._nz),
+            (math.ceil(n / 32), math.ceil(self.ntheta / 32), self._nz),
             (32, 32, 1),
-            (self._buf_sino, self._buf_fde, self.theta, m, mua, n, self.nd,
+            (self._buf_sino, self._buf_fde, self.theta, m, mua, n,
              self.ntheta, self._nz),
         )
-        # STEP3: 1D IFFT on full buf_sino
-        self._buf_sino *= c1dfftshift
+        # STEP3: 1D IFFT on full buf_sino, with the +-1 fftshift on both sides.
+        self._buf_sino *= self._c1
         with self._plan_1d:
             cufft.ifft(self._buf_sino, overwrite_x=True)
-        self._buf_sino *= c1dfftshift
-        # STEP4: normalization, crop.  The 1-D inverse transform divides by nd,
-        # but the Fourier step is 1/n regardless of the detector sampling, so
-        # nd/n puts it back: the sinogram then holds the same values on a finer
-        # grid, and RT is its exact adjoint for any nd.
-        result = self._buf_sino[:, :nz] * (self.nd / (4 * n))
+        self._buf_sino *= self._c1
+        # STEP4: normalization, crop to nz.  The 1-D inverse divides by n and
+        # the Fourier step is 1/n, so only the 1/4 Riemann weight is left.
+        result = self._buf_sino[:, :nz] * 0.25
         if obj.dtype == 'float32':
             result = result.real
         return cp.ascontiguousarray(result)
@@ -235,14 +217,15 @@ class Tomo:
         """Adjoint Radon transform"""
         nz = data.shape[1]
         n  = self.n
-        m, mua, phi, c1dfftshift, c2dfftshift = self.pars
+        m, mua, phi, c2dfftshift = self.pars
 
-        # STEP1: copy into full buf_sino, zero-pad, 1D FFT
-        self._buf_sino[:, :nz] = (data * c1dfftshift).astype('complex64')
-        self._buf_sino[:, nz:] = 0
+        # STEP1: copy into full buf_sino, zero-padding the unused z-slices,
+        # then 1D FFT.  The +-1 arrays are R's, which are their own conjugate.
+        self._buf_sino.fill(0)
+        self._buf_sino[:, :nz] = (data * self._c1).astype('complex64')
         with self._plan_1d:
             cufft.fft(self._buf_sino, overwrite_x=True)
-        self._buf_sino *= c1dfftshift
+        self._buf_sino *= self._c1
         # STEP2: NUFFT scatter from full buf_sino (extra slices are zero,
         # contribute nothing).  The fill is needed because a split tile
         # accumulates into f rather than storing, and empty tiles are skipped.
@@ -254,7 +237,7 @@ class Tomo:
             (z['nsub'], self._nz), (256,),
             (self._buf_fde, self._buf_sino, self.theta,
              z['samples'], z['tile'], z['beg'], z['end'], z['atomic'],
-             m, mua, n, self.nd, self.ntheta, self._nz, z['b'], z['ntx']),
+             m, mua, n, self.ntheta, self._nz, z['b'], z['ntx']),
             shared_mem=z['shmem'],
         )
         # STEP3: 2D IFFT on full buffer (always matches plan)
@@ -271,13 +254,13 @@ class Tomo:
     def _fbp_filter(self, filter_name):
         """1-D frequency response for `filter_name`, built once and cached.
 
-        Depends only on nd, so rebuilding it per call (as this used to) is pure
+        Depends only on n, so rebuilding it per call (as this used to) is pure
         waste on the fbp path.
         """
         h = self._filters.get(filter_name)
         if h is not None:
             return h
-        nd = self.nd
+        nd = self.n
         f  = cp.fft.fftfreq(nd).astype('float32')  # f in [-0.5, 0.5)
         af = cp.abs(f)*4*nd
 
@@ -312,7 +295,7 @@ class Tomo:
 
         Parameters
         ----------
-        data : cupy ndarray, shape [ntheta, nz, nd], float32 or complex64
+        data : cupy ndarray, shape [ntheta, nz, n], float32 or complex64
         filter_name : str  — 'ramp', 'shepp', or 'parzen'
 
         Returns
@@ -348,7 +331,7 @@ class Tomo:
 
         Parameters
         ----------
-        data : array_like [ntheta, nz, nd], float32 or complex64
+        data : array_like [ntheta, nz, n], float32 or complex64
             Sinogram projections (numpy or cupy).
         filter_name : str
             'ramp'   — Ram-Lak ramp filter |ω|
@@ -359,9 +342,7 @@ class Tomo:
         -------
         Reconstruction array [nz, n, n], same dtype as `data`.
         """
-        # n/nd: the forward transform inside RT sums nd detector samples where
-        # the object grid has n, so RT (and hence R^T R) scales with nd/n.
-        norm_const = np.float32(np.sqrt(self.n / self.ntheta) * self.n / self.nd)
+        norm_const = np.float32(np.sqrt(self.n / self.ntheta))
         data = cp.asarray(data)
         res = self.RT(self._filter_sino(data, filter_name))
         res *= norm_const

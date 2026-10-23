@@ -27,6 +27,65 @@ bin 0   1x1   iters 1280 -> 1536
 1 is 2×2, 2 is 4×4. `n`, `nz`, `nobj` and `nzobj` in a level's config are the
 values *at that level*, i.e. the full-resolution value divided by `2**bin`.
 
+## The two misfit models
+
+`model=intensity|amplitude` picks the data term. With `I = |x|^2`, `J = K I`
+the blurred model intensity, `a = sqrt(J)`, `s = sqrt(d)` the measured
+amplitude and `W` the out-of-grid detector mask:
+
+```
+intensity   F0 = 1/N sum W (J - d)^2
+amplitude   F0 = 1/N sum W (a - s)^2
+```
+
+`d` is the measured **intensity** in both; the amplitude path takes its own
+square root. The forward model is identical, so which is right is a noise
+question. Since `(a^2 - d) = (a - s)(a + s)`, the intensity misfit is the
+amplitude misfit carrying an extra per-pixel weight `(a + s)^2 ~ 4d` — the
+Poisson variance. Amplitude is therefore the correctly weighted least squares
+under counting noise, intensity when read noise dominates. Switching to
+amplitude changes `err` and wants `lam_prbfit`/`lam_laplacian` divided by ~4;
+it does not change `rho`.
+
+**The PSF sits in the same place in both.** The focal spot and the detector
+PSF blur intensity incoherently, so the blur cannot fold into the coherent
+`cl_prop.D`; its only legal home is on `I`. Both are Gaussian and are carried
+as one self-adjoint Gaussian `K`, identical at every distance and the identity
+when no blur is configured. The amplitude model compares `sqrt(K I)` against
+`sqrt(d)`: the blur stays on intensity, only the comparison moves.
+
+**One set of derivatives covers both.** Writing the misfit as `1/N sum W g(J)`
+with `u = Re(conj(x) z)` and `v = Re(conj(x) y)`, and `dJ[z] = 2 K(u)`:
+
+```
+F0        = 1/N sum W g(J)
+dF0[y]    = 4/N sum p v                              p = K[W g'/2]
+d2F0[y,z] = 4/N sum { 2 t v + p Re(conj(z) y) }      t = K[W (g''/2) K u]
+                             (+ 4/N sum p Re(conj(x) w))
+```
+
+so the models differ only in two pointwise weights:
+
+| model | g | g'/2 | g''/2 |
+|---|---|---|---|
+| intensity | `(J - d)^2` | `J - d` | `1` |
+| amplitude | `(sqrt J - s)^2` | `(a - s)/(2a)` | `s/(4 a^3)` |
+
+`g''/2 >= 0` for both, so the `t` term is a genuine square and all the
+indefiniteness lives in `p`, which is proportional to the residual and
+vanishes at the solution.
+
+Two things that are easy to get wrong: `W` sits **inside** the outer `K` in
+both `p` and `t`, so the p-weighted terms must not be masked again; and the
+Hessian needs two nested convolutions, not a substitution into a pointwise
+kernel. `1/data_size` counts every pixel, masked or not — renormalizing would
+silently rescale `lam_prbfit`, `lam_laplacian` and `rho`.
+
+The amplitude path divides by `a`, which can be zero, and `1/a^3` blows up
+long before that. Both denominators are floored at `_AMP_FLOOR`; `F0` itself
+is left exact, so only the derivatives are touched, and only where the model
+predicts essentially no signal.
+
 ## Positions and the rotation axis
 
 Positions and `rotation_center_shift` are offsets from the **middle of the

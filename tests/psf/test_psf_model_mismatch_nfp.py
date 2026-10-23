@@ -45,6 +45,15 @@ from holotomocupy.rec_nfp_mpi import RecNFP                        # noqa: E402
 from holotomocupy.psf import psf_taps                              # noqa: E402
 from holotomocupy.logger_config import set_log_level               # noqa: E402
 
+
+def scratch_root():
+    """First writable node-local scratch; never /tmp, a full one breaks the host."""
+    for d in (os.environ.get('HTC_SCRATCH'), '/local/ssd/vnikitin',
+              '/local/vnikitin', os.path.expanduser('~')):
+        if d and os.access(d, os.W_OK):
+            return d
+    raise SystemExit('no writable scratch: set HTC_SCRATCH')
+
 # ID16A near-field ptychography, as in tests/nfp/test.py -- a different setup
 # from the holotomography test above it (33.35 keV, 4 distances).
 ENERGY, PIXEL, FOCUS_DET, Z1 = 17.1, 1.4760147601476e-6 * 4, 1.217, 5.110e-3
@@ -85,7 +94,7 @@ def parse():
     # compared where their F0 is EQUAL, which separates the two.
     p.add_argument('--probe-step', type=int, default=0,
                    help='record channel metrics every N iters; 0 = off')
-    p.add_argument('--path-out', default='/local/ssd/vnikitin/psf_nfp',
+    p.add_argument('--path-out', default=os.path.join(scratch_root(), 'psf_nfp'),
                    help='RecNFP scratch (conv_nfp.csv); never /tmp')
     p.add_argument('--tag', default='', help='suffix for the figure filenames')
     return p.parse_args()

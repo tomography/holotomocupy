@@ -181,42 +181,25 @@ class PrbfitTerm:
         intensity   (lam / prb_size) * || K|D·prb|²      - ref² ||²
         amplitude   (lam / prb_size) * || sqrt(K|D·prb|²) - ref  ||²
 
-    It follows rec_mpi's model rather than being fixed, so the regularizer and
-    the data term always have the same residual scale and lam stays a plain
-    relative weight.  (The history: this term was amplitude-based, F0 moved to
-    intensity, and lam had to grow ~4x -- e.g. 3.1e-3 -> 1.2e-2 -- because the
-    two shapes had drifted apart.  Tying them together is what stops that
-    happening again: BECAUSE this term follows the knob, lam_prbfit carries
-    across a model switch unchanged -- both F0 and this residual rescale by the
-    same ~4x, so their ratio is fixed.  lam_laplacian is the one that must be
-    divided by ~4 for amplitude, since ||∇²u||² does not rescale with the
-    model.  rec_mpi warns about exactly this asymmetry at startup.)
+    It follows rec_mpi's model rather than being pinned, so this residual and
+    F0 rescale together and lam_prbfit carries across a model switch
+    unchanged.  lam_laplacian is the one that must be divided by ~4 for
+    amplitude, since ||∇²u||² does not rescale with the model; rec_mpi warns
+    about that asymmetry at startup.
 
-    `ref` is stored as an AMPLITUDE either way (see below), so the amplitude
-    model compares against it directly and the intensity model squares it.
-    BLURRED in both: the measured flat came off the same detector through the
-    same partially coherent beam as the data.  See the derivation in gradient().
+    K is the same single Gaussian on detector intensity F0 uses: the flat came
+    off the same detector through the same partially coherent beam, so
+    blurring one side of the misfit and not the other would leave the probe
+    absorbing the PSF.  It is self-adjoint, which is what lets the derivatives
+    below move it across the inner product; psf_w=None is the identity.
 
-    K is the same single Gaussian on detector intensity F0 uses -- the measured
-    flat came off the same detector through the same partially coherent beam as
-    the data, so its model is K``|D·prb|``².  Blurring one side of the misfit and
-    not the other would leave the probe absorbing the PSF.  K is self-adjoint
-    (psf_blur is a symmetric separable circulant), which is what lets the two
-    derivatives below move it across the inner product.  psf_w=None is the
-    identity and restores the plain intensity penalty.
+    The amplitude model divides by a = sqrt(K|D·prb|²) and by a³, which blow
+    up at a zero of the propagated probe, so both denominators are floored at
+    _AMP_FLOOR as in F0 -- the energy itself stays exact.
 
-    The intensity model divides by nothing; the amplitude model divides by
-    a = sqrt(K``|D·prb|``²) and by a³, which blow up wherever the propagated probe
-    has a zero, so both denominators are floored at _AMP_FLOOR exactly as in
-    rec_mpi's F0.  The energy itself is left exact; only the derivatives are.
-
-    Owns `ref` (shape [ndist, nz, n] float32) — the per-distance reference probe
-    AMPLITUDE that the regularizer fits against; the square is taken here, at use.
-    It is deliberately still an amplitude: every producer makes one
-    (`reader.read_ref` takes sqrt of the measured flat, `gen_sqrt_ref` and
-    `disp_study.common.gen_ref` return ``|D·prb|``), and squaring in one place beats
-    changing all of them.  Allocated unconditionally so external code can seed it
-    regardless of whether the term is active."""
+    Owns `ref` ([ndist, nz, n] float32), the reference probe AMPLITUDE; it is
+    squared here, at use, because every producer makes an amplitude.
+    Allocated unconditionally so external code can seed it either way."""
 
     _AMP_FLOOR = np.float32(1e-3)   # same floor as Rec._AMP_FLOOR
 

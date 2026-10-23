@@ -1,18 +1,33 @@
 import cupy as cp
 
+# The detector frequency, shared by all three Radon kernels: `gather`,
+# `sample_tiles` and `scatter_binned` must agree to the last bit or R stops
+# being the adjoint of RT.  Keep the literal divide -- a reciprocal multiply
+# is not bit-identical in float32 unless n is a power of two, which the
+# bit-exactness test at n = 64 happens not to catch.
+fun_radon_fr = r"""
+__device__ __forceinline__ float radon_fr(int k, int n)
+{
+    return (k - n * 0.5f) / (float)n;
+}
+"""
+
 gather_kernel = cp.RawKernel(
     r"""
 // Forward only: R gathers polar samples out of the padded Cartesian spectrum.
 // The adjoint is `scatter_binned` below, which must stay consistent with every
-// geometry decision made here -- the guard, the d_ax phase and the stencil.
+// geometry decision made here -- the d_ax phase and the stencil.
+"""
+    + fun_radon_fr
+    + r"""
 extern "C" __global__ void gather(float2* g, float2* f, float* theta, int m, float* mu,
-                                  int n, int ndet, int ntheta, int nz)
+                                  int n, int ntheta, int nz)
 {
     int tx = blockDim.x * blockIdx.x + threadIdx.x;
     int ty = blockDim.y * blockIdx.y + threadIdx.y;
     int tz = blockDim.z * blockIdx.z + threadIdx.z;
 
-    if (tx >= ndet || ty >= ntheta || tz >= nz) return;
+    if (tx >= n || ty >= ntheta || tz >= nz) return;
 
     const float PI     = 3.141592653589793238f;
     const int   twon   = 2 * n;
@@ -22,45 +37,24 @@ extern "C" __global__ void gather(float2* g, float2* f, float* theta, int m, flo
     const float coeff1 = -PI * PI / mu0;
     const float inv_twon = 1.0f / ftwon;
 
-    const int g_ind = tx + tz * ndet + ty * ndet * nz;  // swapped axes
+    const int g_ind = tx + tz * n + ty * n * nz;  // swapped axes
 
-    // Detector frequency in cycles per *object* pixel.  The detector spans the
-    // same field of view as the object (ndet samples of size n/ndet), so the
-    // frequency step is 1/n whatever ndet is -- only the range changes, to
-    // |fr| <= ndet/(2n).  For ndet == n this is the usual (tx - n/2)/n.
-    const float cx = ndet * 0.5f;
-    const float fr = (tx - cx) / (float)n;
+    // Detector frequency in cycles per object pixel, step 1/n.
+    const float fr = radon_fr(tx, n);
 
-    // Samples outside the padded FFT square are skipped, not wrapped; they only
-    // exist once ndet > n.  Wrapping aliased them, which at theta = 0 and 90 is
-    // exact rather than approximate and made those two rows combs -- the source
-    // of the line artifacts on the tomo_upsample=2 path.  The test is on
-    // (x0, y0), not |fr|: the representable spectrum is a square, so a radial
-    // line reaches sqrt(2)/2 at 45 deg and guarding on |fr| would drop corners.
-    // The % twon in the loops below is a different thing and stays: that is the
+    // No out-of-square guard: the largest |fr| is 1/2 and the test is strict
+    // on the upper side, so no node ever leaves the padded FFT's square.  The
+    // % twon in the loops below is a different thing and stays -- that is the
     // stencil straddling the edge of a genuinely periodic spectrum.
-
     const float x0 =  fr * __cosf(theta[ty]);
     const float y0 = -fr * __sinf(theta[ty]);
 
-    // Strict > on the upper side: +1/2 and -1/2 are the same frequency here, so
-    // the fr = -1/2 bin is legitimately wrapped.  It is the tx = 0 bin of every
-    // projection at ndet == n, where the guard must never fire.
-    if (x0 < -0.5f || x0 > 0.5f || y0 < -0.5f || y0 > 0.5f)
-    {
-        g[g_ind] = make_float2(0.0f, 0.0f);
-        return;
-    }
-
     // Put the rotation axis at (n-1)/2, not n/2, so it stays at the detector
     // middle under binning instead of drifting by 0.5*(scale-1).  Undoing the
-    // difference is one phase, exp(-2i*pi*fr*d_ax), with d_ax in object pixels:
-    // half an object pixel for the object axis, half a DETECTOR pixel (= n/ndet
-    // object px) for the detector origin.  The two coincide at ndet == n, which
-    // is why a flat 0.5f was only ever wrong on the tomo_upsample=2 path.
-    // `scatter_binned` applies the conjugate, keeping R and RT adjoint.
-    const float d_ax = 0.5f * (__cosf(theta[ty]) - __sinf(theta[ty]))
-                     - 0.5f * (float)n / (float)ndet;
+    // difference is one phase, exp(-2i*pi*fr*d_ax), half an object pixel for
+    // each of the object axis and the detector origin.  `scatter_binned`
+    // applies the conjugate, keeping R and RT adjoint.
+    const float d_ax = 0.5f * (__cosf(theta[ty]) - __sinf(theta[ty])) - 0.5f;
     float sn_ax, cs_ax;
     __sincosf(-6.283185307179586f * fr * d_ax, &sn_ax, &cs_ax);
 
@@ -107,43 +101,30 @@ extern "C" __global__ void gather(float2* g, float2* f, float* theta, int m, flo
     "gather",
 )
 
-# ---------------------------------------------------------------------------
-# Binned scatter: RT, the adjoint of `gather` above.  Pushing each sample into
-# global memory costs (2m+1)^2 atomicAdds -- 4.6 billion at n = 2048.  Instead
-# `sample_tiles` lists once which samples reach which b x b tile, and
-# `scatter_binned` gives each tile to a block that accumulates in shared memory
-# and writes global once.  Measured 2.5-3.1x faster over n = 256..4736.
-#
-# Both must agree with `gather` on fr, the out-of-square guard and the d_ax
-# phase; those are copied from it verbatim.
-# ---------------------------------------------------------------------------
+# Binned scatter: RT, the adjoint of `gather`.  Pushing each sample straight
+# to global memory costs (2m+1)^2 atomicAdds -- 4.6 billion at n = 2048 -- so
+# `sample_tiles` lists which samples reach which b x b tile and
+# `scatter_binned` accumulates a tile per block in shared memory: 2.5-3.1x
+# faster.  Both must match `gather`'s d_ax phase, which is copied verbatim.
 
 sample_tiles_kernel = cp.RawKernel(
-    r"""
+    fun_radon_fr
+    + r"""
 extern "C" __global__ void sample_tiles(int* out, const float* theta, int m,
-                                        int n, int ndet, int a0, int na,
-                                        int b, int ntx)
+                                        int n, int a0, int na, int b, int ntx)
 {
-    int tx = blockDim.x * blockIdx.x + threadIdx.x;   // detector bin
+    int tx = blockDim.x * blockIdx.x + threadIdx.x;   // frequency bin
     int ty = blockDim.y * blockIdx.y + threadIdx.y;   // angle, relative to a0
-    if (tx >= ndet || ty >= na) return;
+    if (tx >= n || ty >= na) return;
 
     const int   twon  = 2 * n;
     const float ftwon = (float)twon;
 
-    const float fr = (tx - ndet * 0.5f) / (float)n;
+    const float fr = radon_fr(tx, n);
     const float x0 =  fr * __cosf(theta[a0 + ty]);
     const float y0 = -fr * __sinf(theta[a0 + ty]);
 
-    const int o = 4 * (ty * ndet + tx);
-
-    // The gather kernel's out-of-square guard.  Those samples read back as zero
-    // and scatter nothing, so they belong to no tile and are simply left out of
-    // the index -- which is also what keeps the two directions adjoint.
-    if (x0 < -0.5f || x0 > 0.5f || y0 < -0.5f || y0 > 0.5f) {
-        out[o + 0] = -1; out[o + 1] = -1; out[o + 2] = -1; out[o + 3] = -1;
-        return;
-    }
+    const int o = 4 * (ty * n + tx);
 
     int px = n + (int)floorf(ftwon * x0) - m;  if (px < 0) px += twon;
     int py = n + (int)floorf(ftwon * y0) - m;  if (py < 0) py += twon;
@@ -168,7 +149,8 @@ extern "C" __global__ void sample_tiles(int* out, const float* theta, int m,
 
 
 scatter_binned_kernel = cp.RawKernel(
-    r"""
+    fun_radon_fr
+    + r"""
 #define CH 256                     // samples staged per pass == blockDim.x
 extern "C" __global__ void scatter_binned(
     float2* __restrict__ f, const float2* __restrict__ g,
@@ -179,7 +161,7 @@ extern "C" __global__ void scatter_binned(
     const int* __restrict__ sub_end,
     const unsigned char* __restrict__ sub_atomic,
     int m, const float* __restrict__ mu,
-    int n, int ndet, int ntheta, int nz, int b, int ntx)
+    int n, int ntheta, int nz, int b, int ntx)
 {
     // Real and imaginary as two planes with row stride b+1, not interleaved
     // float2: interleaved, a warp's .x writes hit only 16 of the 32 banks and
@@ -228,26 +210,25 @@ extern "C" __global__ void scatter_binned(
       __syncthreads();
       if (threadIdx.x < cnt) {
           int s0 = bin_samples[base + threadIdx.x];
-          int a0i = s0 / ndet;
+          int a0i = s0 / n;
           ss[threadIdx.x] = s0;
-          sg[threadIdx.x] = g[(s0 - a0i * ndet) + tz * ndet + a0i * ndet * nz];
+          sg[threadIdx.x] = g[(s0 - a0i * n) + tz * n + a0i * n * nz];
       }
       __syncthreads();
       if (jperm < cnt)
       {
         const int s = ss[jperm];
-        const int a = s / ndet;            // angle
-        const int c = s - a * ndet;        // detector bin
+        const int a = s / n;               // angle
+        const int c = s - a * n;           // frequency bin
 
-        const float fr  = (c - ndet * 0.5f) / (float)n;
+        const float fr  = radon_fr(c, n);
         const float cs_t = __cosf(theta[a]), sn_t = __sinf(theta[a]);
-        const float x0 =  fr * cs_t;
-        const float y0 = -fr * sn_t;
-        // No out-of-square guard here: sample_tiles already dropped those.
+        const float x0 =  fr * cs_t;       // must match the gather exactly,
+        const float y0 = -fr * sn_t;       // or RT stops being R's adjoint
 
         // The gather kernel's rotation-axis phase, conjugated: this is the
         // adjoint of the phase R applies after gathering.
-        const float d_ax = 0.5f * (cs_t - sn_t) - 0.5f * (float)n / (float)ndet;
+        const float d_ax = 0.5f * (cs_t - sn_t) - 0.5f;
         float sn_ax, cs_ax;
         __sincosf(-6.283185307179586f * fr * d_ax, &sn_ax, &cs_ax);
         const float2 gin = sg[jperm];
@@ -789,18 +770,10 @@ void __global__ dsadj(float2* f, float2* dt1, float2* dt2, float2* c, float2 *g,
 )
 
 
-# ---------------------------------------------------------------------------
-# Magnification-differentiating variants of ds / d2s / dsadj.
-#
-# The shift+demagnify operator samples psi at
-#     x = mag_x * (tx - (n-1)/2) - r_x + (npsi-1)/2,
-# so d/dmag_x = tau_x * d/dx and d/dr_x = -d/dx, i.e.
-#     d/dmag_axis = -tau_axis(pixel) * d/dr_axis.
-# A magnification perturbation Delta_m can therefore be folded into a per-pixel
-# effective position perturbation Delta_r_eff = Delta_r - tau * Delta_m, which
-# makes the m-derivative cost exactly one extra kernel launch instead of a
-# separate sweep.  tau is the pixel coordinate measured from the tile centre.
-# ---------------------------------------------------------------------------
+# Magnification-differentiating variants of ds / d2s / dsadj.  Sampling at
+# x = mag_x*(tx - (n-1)/2) - r_x + (npsi-1)/2 gives d/dmag = -tau*d/dr, with
+# tau the pixel coordinate from the tile centre, so a Delta_m folds into an
+# effective Delta_r_eff = Delta_r - tau*Delta_m: one extra launch, not a sweep.
 
 dsm_kernel = cp.RawKernel(
     r"""

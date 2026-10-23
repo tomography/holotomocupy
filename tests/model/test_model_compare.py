@@ -142,7 +142,6 @@ def make_args(model, niter, **kw):
     a = SimpleNamespace(
         nz=nz, n=n, nzobj=nzobj, nobj=nobj,
         ntheta=ntheta, ndist=ndist, nchunk=nchunk, niter=niter, start_iter=0,
-        tomo_upsample=1,
         # obj only: prb/pos/tp frozen, so rho drops out of the line search
         rho=[1, 0, 0, 0], lam_prbfit=0, lam_laplacian=0,
         checkpoint_step=-1, error_step=1, vis_step=-1, check_approx=False,

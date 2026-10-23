@@ -23,7 +23,7 @@ the MPI ones need `mpirun -np N`.
 | `psf` | the Gaussian blur operator, F0's derivatives with it, and end-to-end inside `Rec` | GPU | min |
 | `rec` | the `\|\|obj^{n+1} - obj^n\|\|^2` convergence metric | GPU | s |
 | `shift` | `Shift.curlyS` against scipy, and `ShiftFFT` as its drop-in | GPU | s |
-| `tomo` | `Tomo`'s oversampled detector (`nd`) and the `tomo_upsample` chain | GPU | min |
+| `tomo` | `Tomo`'s binned adjoint scatter, and R/RT timing | GPU | min |
 
 After any change to the solver run `unit/run.sh` first — it is the fast,
 complete one. Then `psf`, `prbfit` and `find_shifts_extra` for the parts it

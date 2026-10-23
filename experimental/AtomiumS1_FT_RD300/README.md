@@ -842,8 +842,9 @@ shifts_final = random_shifts + rhapp_shifts + motion_shifts + correct3d_shifts
 
 > **As shipped, two of those four terms are zero.** `motion_src=none`, so
 > `motion_shifts` is identically zero and step 7 owns the whole drift; and
-> `correct3D` is not read any more — step 7 writes
-> `correct_correct3D_extra.txt`, which **step 6** applies, not step 3. The
+> ESRF's `correct3D` is not read any more — step 7 writes
+> `drift_round{1,2}/correct_correct3D_extra.txt`, which **step 3** folds in as
+> a fourth term via `correct3d_extra_files`. The
 > retake estimator that would fill `motion_shifts` exists but is not validated:
 > it reads ≈ 0 wherever the true drift is below ~20 object px. See ["What the
 > retake estimator actually does" in the HT_RD300
@@ -1178,12 +1179,25 @@ and costs four times as much per evaluation. `--ntheta` overrides it. The
 output file still carries a row for every angle in the scan, because the fit
 is a polynomial and is evaluated back onto the full grid.
 
-It writes `correct_correct3D_extra.txt` into this directory, in Peter's layout
-and binned pixels. Step 6 adds it to the positions it reads
-(`correct3d_extra=1` in `config_step6_*.conf`), so the next reconstruction is
-a **step-6 rerun** — steps15 is not involved and `cshifts_final` does not
-change. `correct3d_extra=0` ignores the file without deleting it, which is how
-the with/without pair gets reconstructed.
+It writes `correct_correct3D_extra.txt` into `--out` (`drift_round1/` or
+`drift_round2/`), in Peter's layout and binned pixels.
+
+**`steps15` applies it, not step 6.** Naming the file in
+`correct3d_extra_files` in a steps15 config and re-running with
+`start_step=3` folds it into `cshifts_final` as a step-3 term, so step 4's
+binned data, step 4b's measured axis and step 5's Paganin+FBP seed volume all
+see it. Step 6 used to add it to the positions in its forward model alone,
+which left the seed volume drift-blurred; `Reader.read_correct3d_extra` and
+the `correct3d_extra` key are **deleted**, and a config still setting
+`correct3d_extra=1` next to a real file is a hard `SystemExit` rather than a
+silent no-op.
+
+The files are a **list, and they are summed**: once a correction is in the
+data the next step 7 measures only the residual, so round 2's config names
+round 1's file as well. `steps15` mean-removes both columns first — a constant
+horizontal shift *is* the rotation axis, which step 4b measures itself a few
+lines later, and a constant vertical one is a rigid object shift no tomogram
+can see.
 
 **What it cannot tell you.** The volume it re-projects was reconstructed with
 the current shifts, so part of the answer is the metric's own bias rather than
@@ -1202,13 +1216,19 @@ qstat -u $USER                                     # watch it
 tail -f slurm-*.out                                # the job log, in this directory
 ```
 
-[`polaris_run.sh`](polaris_run.sh) is **the whole chain in one job**: four
-literal `mpiexec` lines -- `steps15.py`, then `step6.py` at bin 2, bin 1, bin 0
--- each ending `|| exit $?` so a failed stage stops the job instead of letting
-the next level seed itself from a checkpoint that was never written. To run
-only part of it, comment out the lines you do not want. The header asks for
-`preemptable`, 2 nodes, 18 h; the job re-queues if it is evicted, so the
-resume rules below matter.
+[`polaris_run.sh`](polaris_run.sh) holds **eight stages as literal `mpiexec`
+lines** -- a two-round drift loop (`steps15` → frozen `step6` → `step7` →
+`steps15 start_step=3`, twice) and then the production `step6` ladder at bin
+2, 1, 0 with the positions free. Each line ends `|| exit $?` so a failed stage
+stops the job instead of letting the next level seed itself from a checkpoint
+that was never written. To run only part of it, comment out the lines you do
+not want; the `# [sN]` prefixes mark which stage each belongs to.
+
+It does **not** fit in one job: four submissions of ~1 h 40 / 1 h 45 / 1 h /
+2 h 05 against the 3 h `small` cap. The stage list, the reason the drift is
+applied at step 3, why the two rounds must be summed rather than replaced, and
+the disk budget are in
+[`../AtomiumS1_FT_RD000/README.md`](../AtomiumS1_FT_RD000/README.md#the-eight-stages--a-two-round-drift-loop-then-the-production-ladder).
 
 There used to be a `check_data_read.py` pre-flight here -- it resolved the
 paths step 3 would read and checked the shift files' shapes, units and bin

@@ -261,12 +261,12 @@ correlation peak is only about twice the noise floor (A−B RMS improves from
 0.0819 to 0.0776, a 5 % gain). ±1.7 px is 14 nm at a 7.5 nm voxel — enough to
 soften the reconstruction. Run steps 1–5 first, then
 `python step5_center_sweep.py config_steps15.conf`, and put the winner in
-`config_steps15.conf` **and** all three `config_step6_bin*.conf` before starting
+`config_steps15.conf` **and** both `config_step6_bin*.conf` before starting
 bin 2.
 
 ## What the refinement did to the positions
 
-`python show_pos_errors.py config_step6_bin0.conf -o pos_errors_total.png`
+`python show_pos_errors.py config_step6_bin1.conf -o pos_errors_total.png`
 (add `--root /eagle/APS_IRI=$HOME/eagle` to run it off an sshfs mount).
 
 ![total position correction](pos_errors_total.png)
@@ -338,7 +338,7 @@ Polaris**.
 
 ## Is the sample moving, or the stage?
 
-`python diagnose_positions.py config_step6_bin0.conf -o pos_diagnosis.png`
+`python diagnose_positions.py config_step6_bin1.conf -o pos_diagnosis.png`
 
 ![what the corrections are](pos_diagnosis.png)
 
@@ -505,7 +505,7 @@ his format, so a re-run can start from the aligned geometry instead of
 travelling there:
 
 ```bash
-python estimate_correct3d.py config_step6_bin0.conf \
+python estimate_correct3d.py config_step6_bin1.conf \
     --root '/eagle/APS_IRI='$HOME'/eagle' --cache /tmp/poserr2.npz --write .
 ```
 
@@ -587,10 +587,8 @@ the signal is a 3-lobed bearing runout — and the rigid part is absorbed by
 
 ## `nobj` = 5056
 
-(This section is about the **projection** grid, 5056 at bin 0 and 5056/2^bin
-below it. The object's x/y grid is half of that at every level — see
-`tomo_upsample` in **The three step-6 levels** below — but everything derived
-here, the margin included, is a projection-plane quantity and is unaffected.)
+(The object and the projection plane share one grid: 5056 at bin 0 and
+5056/2^bin below it.)
 
 The grid has to hold the sample plus the whole displacement sweep:
 4096 + 2 × 471 = 5038, rounded up to **5056 = 79 × 64**. It bins cleanly over
@@ -742,7 +740,7 @@ random-displacement amplitude, so it is in raw detector px and
 The axis is **logged, never applied**. There is no knob to make nabu win, on
 purpose: the axis is degenerate with the x column of `cshifts_final`, so it has
 to be typed into `rotation_center_shift` in `config_steps15.conf` **and** into
-all three `config_step6_bin*.conf` together — a switch that changed only step 5
+both `config_step6_bin*.conf` together — a switch that changed only step 5
 would silently desynchronise it from step 6. What the run does instead is print
 nabu's value and every candidate conf, and warn past 0.5 raw px. Here the two
 agree to 0.003 px, so nothing fires.
@@ -790,132 +788,47 @@ Peter's shift files change again, since `rotation_center_shift` and the x column
 of `cshifts_final` land in the same slot and only their sum is defined:
 
 ```bash
-# comment out the three step-6 mpiexec lines, leaving steps15
+# comment out the two step-6 mpiexec lines, leaving steps15
 qsub polaris_run.sh
 python step5_center_sweep.py config_steps15.conf      # on a login node
-# edit rotation_center_shift in ALL FOUR configs
-# comment out the steps15 line, uncomment the three step-6 lines
+# edit rotation_center_shift in ALL THREE configs
+# comment out the steps15 line, uncomment the two step-6 lines
 qsub polaris_run.sh
 ```
 
-The three step-6 levels share one `path_out`, so each seeds itself from the
-previous level's checkpoint via `start_iter` and `Reader.read_checkpoint`
-upsamples obj/prb/pos onto the finer grid. Iteration numbering is cumulative:
+The two step-6 levels share one `path_out`, so bin 1 seeds itself from bin 2's
+checkpoint via `start_iter` and `Reader.read_checkpoint` upsamples obj/prb/pos
+onto the finer grid. Iteration numbering is cumulative:
 
-| config | bin | n | obj x/y | proj | start_iter | niter |
-|---|---|---|---|---|---|---|
-| `config_step6_bin2.conf` | 2 (4×4) | 1024 | 632 | 1264 | 0 | 1025 |
-| `config_step6_bin1.conf` | 1 (2×2) | 2048 | 1264 | 2528 | 1024 | 1281 |
-| `config_step6_bin0.conf` | 0 (1×1) | 4096 | **2528** | 5056 | 1280 | 1537 |
+| config | bin | n | obj = proj | start_iter | niter |
+|---|---|---|---|---|---|
+| `config_step6_bin2.conf` | 2 (4×4) | 1024 | 1264 | 0 | 1025 |
+| `config_step6_bin1.conf` | 1 (2×2) | 2048 | 2528 | 1024 | 1281 |
 
-**Every level sets `tomo_upsample=2`,** with a parallel `tomo_upsample=1` ladder
-in `config_step6_u1_bin*.conf` for comparison (see **The two arms** below).
-`tomo_upsample=2` decouples the object grid from the
-projection grid: the object's x/y is half the projection width, so at bin 0 `R`
-maps `[5056, 2528, 2528] → [4000, 5056, 5056]`. The projection plane is
-bit-for-bit the grid it always was — same FOV, same sampling, same centre — so
-`pos`, `rotation_center_shift`, `eff_demag`, the probe, `Propagation` and the
-whole cascade below `fwd_tomo` are untouched, and the fit still sees the full
-detector at every level. What changes is that the object costs a quarter of the
-memory: bin 0's would otherwise be 5056³. The level-to-level handoff stays a
-plain ×2 in obj z, obj x/y, prb and pos, exactly as before.
+**The ladder stops at bin 1**, so the volume is 2528 voxels across at 15 nm,
+not 5056 at 7.5 nm. A bin-0 level would be 5056³ and was never run.
 
-The volume is anisotropic during the run — z voxel `v`, x/y voxel `2v`. That is
-deliberate: z costs nothing extra in the Radon transform. `bin_z.py` averages
-the bin-0 result down to an isotropic 2528³ afterwards, outside the
-reconstruction:
+There used to be a second, longer ladder on an anisotropic grid — the object
+x/y at half the projection pitch, which bought bin 0 at a quarter of the
+memory, with `bin_z.py` averaging the result back to isotropic afterwards.
+That option is gone: the object grid and the projection plane now share one
+pitch, so the configs and scripts for it have been deleted and the arm is not
+reproducible from this directory. Its output is still on eagle under
+`<pfile>_rec6`.
 
-```bash
-mpiexec -n 8 python bin_z.py --iter 1536 --zbin 2   # -> checkpoint_1536_zbin2.h5
-python extract_tiff.py --iter 1536 ...              # point it at the binned file
-```
-
-`lam_laplacian` **must stay 0 at every level** now: its stencil assumes
-isotropic voxels and would penalise z gradients 4× too strongly against a
-z:x = 1:2 object. `Rec` warns if both are on. Bins 2 and 1 previously ran it at
-5e-5 and 1.25e-5; those levels now have no Laplacian term at all. Restoring it
-would need per-axis weights in `LaplacianTerm`, which is not implemented. The
-`tomo_upsample=1` arm has it at 0 too, even though its voxels are isotropic and
-the stencil would be valid there — the two arms are only comparable if they
-regularise the same way.
-
-The detector frequencies above the object grid's Nyquist -- which only exist
-once the projection plane is finer than the object -- **wrap**: the index is
-taken mod 2n, so the object is modelled as a delta comb on its own grid and
-those bins carry aliased replicas of the low frequencies.  That is what
-`~/APS_PXM/tomo_usfft` does, and this kernel matches it.  The band-limited
-alternative -- zero those bins, since a coarse object physically cannot produce
-content above its own Nyquist -- is carried as a commented-out block in `gather`
-in `cuda_kernels.py` and is restored by uncommenting.
-
-The two differ **only** above the object's Nyquist; the `|f| < 1/2` content is
-identical.  Measured at `n = 128 -> nd = 256`, 64 angles, disc phantom, against
-the true fine-grid line integrals:
-
-| | in-band err | out-of-band power | total model err | `fbp` at `nd=2n` |
-|---|---|---|---|---|
-| wrap | 0.0255 | 17.24x truth | 0.1925 | 4.3219 |
-| zero | 0.0255 | 0.06x truth | 0.0278 | 0.4405 |
-
-`fbp` at `nd = n` is 0.4405 for both, so zeroing is what makes `nd = 2n`
-reproduce it.  BH never calls `fbp`; step 5's initial guess does.  On the
-synthetic e2e run the solver converges under both, final/initial `err` 0.0855
-(wrap) against 0.0672 (zero) -- so this choice is a model-accuracy question, not
-the cause of a stall.
-
-At `theta = 0` and `90` degrees -- and only there -- the wrap is exact rather
-than aliasing, and those two sinogram rows come out as **combs** with every odd
-detector sample exactly zero.  The shift between detector bins `tx` and `tx+n`
-is `2n*cos(theta)` cells in the padded spectrum, and the mod-`2n` wrap maps it
-onto itself only when that is `== 0 (mod 2n)`, i.e. `cos`/`sin` in `{0, +-1}`.
-An integer shift is not sufficient: `theta = atan(3/4)` at `2n = 320` shifts by
-a whole 256 cells and still aliases (`odd/even = 1.006`, no comb).
-
-In practice this is **2 rows out of 4000** -- 0.05% of the sinogram -- and zero
-rows if the angle grid does not land exactly on 0 and 90 degrees.  It is a
-curiosity, not a reason to pick one model over the other; the real cost of the
-wrap is the 17x out-of-band aliasing above, which affects every angle and is
-invisible in a sinogram because it sits above the object's Nyquist.
-
-At `nd = n` neither branch can trigger -- `fr` is in `[-1/2, 1/2)` -- so the
-`tomo_upsample=1` arm and every pre-`tomo_upsample` run are bit-for-bit
-unchanged whichever way the block is set (`max|R_wrap - R_zero| = 0`).
-
-Unrelated trap found while measuring this: `R` returns **all zeros** for
-`n % 4 == 1` (the `(1 - n % 4)` factor in `phi` evaluates to 0), at any `nd`.
-Every size in this ladder is even, so it never bites here.
-
-Two test scripts cover the option, both single-GPU and file-free:
-`tests/tomo/test_tomo_nd.py` for the operator (`nd = n` is bit-identical to the
-un-parameterised `R`, `R`/`RT` stay adjoint at `nd = 2n`, `R`'s *values* are
-`nd`-independent, and the `|f| >= 1/2` bins carry the aliased replicas with the
-θ = 0 and 90° rows combed — those last checks pin down which aliasing model is
-compiled in), and `tests/tomo/test_upsample_e2e.py` for the
-plumbing: a synthetic 2-distance step-6 run reconstructed from the same data at
-`nobj=160, upsample=1` and at `nobj=80, upsample=2`, plus the bin1 → bin0
-checkpoint read (obj z ×2, obj x/y ×1, prb ×2, pos ×2).
-
-The half-set ladders carry the same `tomo_upsample=2` at all three levels, so
-the three volumes — full, p0, p1 — share one grid and are directly comparable.
+`lam_laplacian` is **0 at every level**, left over from that arm: its stencil
+assumes isotropic voxels, which only the surviving ladder has. Bins 2 and 1
+once ran it at 5e-5 and 1.25e-5, and restoring those is now a valid thing to
+do — the two arms were only kept comparable by regularising the same way, and
+there is no second arm any more.
 
 **Step 5 is untouched by this**, and does not have to be re-run. It writes its
-Paganin+FBP init on the PROJECTION grid — `/exchange/obj_init_re60_2` at
-1264³ — exactly as it always has, and `Reader.read_obj` averages it 2×2 in x/y
-onto the object grid when the step-6 config asks for `tomo_upsample=2`. Binning
-is an average, not a sum, because the forward model gives
-`proj = C · mean_j(obj_j)` along the ray independently of the object grid; that
-is the same value convention that lets obj carry between bin levels unrescaled
-and that `bin_z.py` uses. Measured on a synthetic phantom, the two arms get
-equivalent starting points: initial-guess best-fit scale 0.605 (u1) vs 0.647
-(u2) against the truth, and `||R(init/norm) − psi||/||psi||` 0.378 vs 0.351.
-z is not binned — the object keeps the full projection z.
-
-Only bin 2 reads `obj_init` at all (`start_iter=0`); bins 1 and 0 resume from
-checkpoints.
+Paganin+FBP init at 1264³, which is exactly the bin-2 grid. Only bin 2 reads
+`obj_init` at all (`start_iter=0`); bin 1 resumes from a checkpoint.
 
 ### Iterations, walltime and disk
 
-1024 iterations at bin 2, then 256 each at bin 1 and bin 0. `polaris_run.sh`
+1024 iterations at bin 2, then 256 at bin 1. `polaris_run.sh`
 does not repeat them in its comments, so the config is the single place they
 live.
 
@@ -925,8 +838,9 @@ resubmit loses at most 32 iterations.
 
 **Walltime.** No timings exist for this scan. The closest measured ladder is
 `../Y350a_HT` (4 distances, ntheta=4000, n=4096, nobj=4608) on 2 nodes / 8
-ranks: 13 min + 22 min + 1 h 47 min ≈ 2 h 25 min of step 6. Scaling by the
-1.20× area ratio gives ≈2 h 55 min here. Steps 1–5 read 537 GB of EDF and write
+ranks: 13 min + 22 min for its two coarse levels. Scaling by the 1.20× area
+ratio gives ≈3 h 20 min here, which is why the script asks for 2:50 and
+expects a resubmit to finish bin 1. Steps 1–5 read 537 GB of EDF and write
 ~2.1 TB back and were never timed on any scan — that is the real unknown, and
 why the script asks for 18 h. Trim it once the first `.out` file exists.
 
@@ -942,9 +856,9 @@ why the script asks for 18 h. Trim it once the first `.out` file exists.
 `start_level_rec=1` to stop at the 2×2 level if that changes.
 
 `<pfile>_obj.h5` is small because `start_level_rec=2`: step 5 writes a
-Paganin+FBP init only for bin 2, and only bin 2 ever reads one (bins 1 and 0
-resume from checkpoints). That is 1264 × 632² × 4 B × 2 = 4 GB. Lowering
-`start_level_rec` to 0 would add 5056 × 2528² (258 GB).
+Paganin+FBP init only for bin 2, and only bin 2 ever reads one (bin 1 resumes
+from a checkpoint). That is 1264³ × 4 B × 2 = 16 GB. Lowering
+`start_level_rec` to 0 would add 5056³ (517 GB).
 
 ## Probe
 
@@ -978,8 +892,8 @@ So there are two prerequisites for a measured probe, in order:
    `entry_NFP_before_000k`, **not** `entry`.
 
 Until then no `config_step0.conf` is provided. The commented `prb_file` line in
-`config_step6_bin2.conf` is where it would go once it exists; bins 1 and 0
-inherit the probe from the previous level's checkpoint, so it only ever goes in
+`config_step6_bin2.conf` is where it would go once it exists; bin 1
+inherits the probe from the previous level's checkpoint, so it only ever goes in
 the bin-2 config.
 
 ## `paganin` = 60
@@ -987,7 +901,7 @@ the bin-2 config.
 `delta/beta = 60`, set 2026-09-07. Peter's octave driver for this scan says
 `delta_beta=20` (`<pfile>_/ht_<pfile>.m`); 60 is a deliberate override — the
 same value the 20 nm Y350a scan uses — chosen for the step-5 initial volume, and
-it must be identical in `config_steps15.conf` and all three
+it must be identical in `config_steps15.conf` and both
 `config_step6_bin*.conf` because step 6 rebuilds the Paganin reference with it.
 The driver's other settings do corroborate the rest of the config:
 `nvue=4000`, `refon=4000`, `numbers=[1 2 3 4]`, `random_disp=1`,
@@ -999,7 +913,7 @@ The driver's other settings do corroborate the rest of the config:
 |---|---|
 | [`esrf_layout.py`](esrf_layout.py) | **the only place that knows bliss from ewoks**; filenames + geometry |
 | [`config_steps15.conf`](config_steps15.conf) | steps 1–5 |
-| [`config_step6_bin{2,1,0}.conf`](config_step6_bin2.conf) | the BH ladder |
+| [`config_step6_bin{2,1}.conf`](config_step6_bin2.conf) | the BH ladder |
 | [`polaris_run.sh`](polaris_run.sh) | PBS job, one `mpiexec` line per stage; comment out what you do not want |
 | [`show_geometry.py`](show_geometry.py) | prints the derived geometry and the per-level config blocks |
 | [`scan_overview.py`](scan_overview.py) | the overview figure above |

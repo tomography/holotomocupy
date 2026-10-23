@@ -51,11 +51,10 @@ were re-taken as scan 0006 and only the master link table records it.
 
 All 44 NXtomo virtual sources fail to resolve — our eagle copies flatten the
 ESRF `<sample>` level — so `Layout` falls back from `nxvds` to **`ewoks`**:
-geometry from the NXtomo, frames from the EDFs. Expected, and
-[`preflight.py`](preflight.py) prints it rather than letting it pass silently.
-Frames on all four planes were spot-checked non-zero with
-[`../AtomiumS1_HT_RD300/check_frames_nonzero.py`](../AtomiumS1_HT_RD300/check_frames_nonzero.py);
-`preflight.py` deliberately reads none.
+geometry from the NXtomo, frames from the EDFs. Expected; `Layout` logs the
+fallback rather than letting it pass silently. Frames on all four planes were
+spot-checked non-zero with
+[`../AtomiumS1_HT_RD300/check_frames_nonzero.py`](../AtomiumS1_HT_RD300/check_frames_nonzero.py).
 
 ### Geometry, from the `.info` sidecars
 
@@ -107,8 +106,8 @@ shifts_final = random_shifts + motion_shifts + rhapp_shifts
 | step-4b axis | measured on bin-0 Paganin phase |
 
 **`motion_src=none`.** Sample drift is *not* estimated in step 3; step 7 fits
-it out of a finished volume and writes `correct_correct3D_extra.txt`, which
-**step 6** applies. The retake-based estimator in
+it out of a finished volume into `drift_round1/correct_correct3D_extra.txt`,
+which the steps15 re-run folds into `cshifts_final` at **step 3**. The retake-based estimator in
 [`estimate_quali_motion.py`](estimate_quali_motion.py) is present and
 `motion_src=quali` switches it on, but **it does not work and must be left
 off** — on raw ID16A frames the correlation is pinned to zero lag out to
@@ -138,21 +137,22 @@ itself, and what is left is a per-angle global shift that step 7 fits.
 qsub polaris_run.sh           # 2 nodes, 18 h, preemptable: the full two-pass ladder
 ```
 
-[`preflight.py`](preflight.py) runs first and fails the job on a half-copied
-scan — `Layout` infers `ndist` by globbing `{pfile}_[0-9]_/`, so a scan caught
-mid-copy would otherwise reconstruct at the wrong number of planes with no
-error anywhere. It also checks frame counts, `.info` agreement across planes,
-the geometry cross-check, and the shift-table row counts.
+Check the scan is fully copied before submitting: `Layout` infers `ndist` by
+globbing `{pfile}_[0-9]_/`, so a scan caught mid-copy reconstructs at the wrong
+number of planes with no error anywhere. Read back the `ndist` and frame counts
+`Layout` logs at the top of the job.
 
-### The two-pass ladder
+### The two-pass ladder, with a steps15 re-run in the middle
 
 ```
 PASS 1   steps15
          step6  config_step6_bin2_nopos.conf   iter    0 -> 1024   lam_laplacian 5e-5
          step6  config_step6_bin1_nopos.conf   iter 1024 -> 1280   lam_laplacian 1.25e-5
 STEP 7   step7  config_step6_bin1_nopos.conf   --iter 1280 --bin 1
-         -> correct_correct3D_extra.txt, next to the configs
-PASS 2   step6  config_step6_bin2.conf         iter    0 -> 1024   <- applies the correction
+         -> drift_round1/correct_correct3D_extra.txt
+         steps15 config_steps15_extra1.conf    start_step=3
+         -> the drift is now IN cshifts_final, and so in steps 4, 4b and 5
+PASS 2   step6  config_step6_bin2.conf         iter    0 -> 1024   <- drift-corrected data
                                                                    rho 1.0,0.05,0.04,0
          step6  config_step6_bin1.conf         iter 1024 -> 1280   rho 1.0,0.05,0.02,0
          step6  config_step6_bin0.conf         iter 1280 -> 1536   rho 1.0,0.05,0.01,0
@@ -160,32 +160,50 @@ PASS 2   step6  config_step6_bin2.conf         iter    0 -> 1024   <- applies th
 ```
 
 `_nopos` is pass 1's own set of configs, differing from pass 2's in exactly
-three keys: the third `rho` component — the position direction — is **0, so
-positions are frozen**; `correct3d_extra=0`; and `path_out` is
+two keys: the third `rho` component — the position direction — is **0, so
+positions are frozen**; and `path_out` is
 `*_rec6_paper_nopos` rather than `*_rec6_paper`. Pass 1 therefore produces a
 volume whose drift has *not* been refined away, which is what step 7 needs in
 order to measure that drift; the two trees do not collide.
 
-Two passes because step 7's per-angle drift is only read at **bin 2** — the one
-rung with `start_iter=0`, where `Reader.read_pos` adds it to `cshifts_final`.
-bin 1 and bin 0 inherit it through the checkpoint; re-adding would double count.
-The same three configs serve both passes: `find_latest_checkpoint` returns
-`None` whenever `start_iter=0`, so pass 2's bin 2 ignores what pass 1 left and
-re-seeds from the step-5 Paganin+FBP volume. During pass 1 the correction file
-does not exist yet, so bin 2 logs "positions unchanged" and skips it — the
-sequencing is self-enforcing on a first run.
+**The drift goes in at step 3, not step 6.** It used to be handed to step 6,
+which added it to the positions in its forward model — but step 4's binned
+data, step 4b's measured rotation axis and step 5's Paganin+FBP seed volume
+were all still built from drift-blurred projections, so pass 2 started from a
+smeared seed and had to work the correction back out of it. The steps15 re-run
+in the middle of the ladder fixes every consumer at once: it names the file in
+`correct3d_extra_files`, step 3 adds it to `cshifts_final` as a fifth shift
+term, and steps 4, 4b and 5 are rebuilt on top of that. `start_step=3` skips
+only the EDF conversion, which has not changed. Nothing is cached, so step 4b
+re-measures the axis against the new shifts — which is what you want, it
+measures a residual.
 
-### Re-submitting a finished run silently loses work
+`Reader.read_correct3d_extra` and the `correct3d_extra` config key are gone
+with the old path, so nothing can apply the file behind steps15's back. Pass 2
+then runs the whole ladder — bin 2, 1, 0 — on drift-corrected data with the
+positions free; `find_latest_checkpoint` returns `None` whenever
+`start_iter=0`, so pass 2's bin 2 ignores what pass 1 left and re-seeds from
+the new step-5 volume.
 
-On a second submission `correct_correct3D_extra.txt` already exists, so pass 1
-applies it; step 7 then re-measures from an already-corrected volume and
-**overwrites** the file with the residual. Step 6 *adds* the file to
-`cshifts_final` rather than accumulating, so the original correction is lost,
-not doubled — the second run is worse than the first and nothing errors.
+### Re-submitting, and what a second round would mean
 
-`polaris_run.sh` refuses to start pass 1 when the file is present. After a
-mid-pass-2 preemption, moving the file aside is the **wrong** answer: comment
-out pass 1 and step 7 and resubmit pass 2 alone. Resume itself is manual —
+Step 7 writes into `drift_round1/` and step 3 **sums** whatever
+`correct3d_extra_files` names, so a re-run can no longer overwrite a
+correction with its own residual the way the old single-file scheme could.
+The `polaris_run.sh` guard that refused to start when the file was present is
+gone with it.
+
+What a straight re-submission *does* do is refit on top of the correction
+already in the data, because pass 1 reads `cshifts_final` as it stands. That
+is a second round, and it is only worth anything if it is deliberate: point
+step 7 at `drift_round2/` and name **both** files in `correct3d_extra_files`
+— which is what [`config_steps15_extra2.conf`](config_steps15_extra2.conf)
+is for. Step 7 only ever measures what is left over, so the rounds accumulate;
+naming round 2 alone would throw round 1 away. The FT directories run two
+rounds by design — see
+[`../AtomiumS1_FT_RD000/polaris_run.sh`](../AtomiumS1_FT_RD000/polaris_run.sh).
+
+Resume itself is manual —
 `find_latest_checkpoint` globs `checkpoint_*{start_iter:04}.h5`, so set
 `start_iter` to the highest checkpoint on disk by hand.
 
@@ -205,4 +223,4 @@ copied verbatim, because the geometry and the BH ladder are identical.
 | rhapp | measured by `estimate_rhapp.py`; no `rhapp.mat` here, so no `--validate` target |
 | motion | **none** — `motion_src=none`; step 7 owns the whole drift |
 | axis | measured at step 4b; `rotation_center_shift=0` everywhere, and no ESRF number to cross-check against |
-| correct3d | not a step-3 term; step 7 writes `correct_correct3D_extra.txt` and step 6 applies it |
+| correct3d | step 7 writes `drift_round1/correct_correct3D_extra.txt`; step 3 folds it into `cshifts_final` on the `_extra1` re-run |

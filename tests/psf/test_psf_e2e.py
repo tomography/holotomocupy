@@ -58,6 +58,15 @@ import holotomocupy.rec_mpi as rec_mpi
 from holotomocupy.rec_mpi import Rec, _psf_taps
 from holotomocupy.logger_config import set_log_level
 
+
+def scratch_root():
+    """First writable node-local scratch; never /tmp, a full one breaks the host."""
+    for d in (os.environ.get('HTC_SCRATCH'), '/local/ssd/vnikitin',
+              '/local/vnikitin', os.path.expanduser('~')):
+        if d and os.access(d, os.W_OK):
+            return d
+    raise SystemExit('no writable scratch: set HTC_SCRATCH')
+
 cp.cuda.set_pinned_memory_allocator(None)
 
 FAILED = []
@@ -98,7 +107,6 @@ def make_args(psf_sigma, niter=8, **kw):
     a = SimpleNamespace(
         nz=nz, n=n, nzobj=nzobj, nobj=nobj,
         ntheta=ntheta, ndist=ndist, nchunk=nchunk, niter=niter, start_iter=0,
-        tomo_upsample=1,
         rho=[1, 0.05, 0.02, 0], lam_prbfit=LAM_PRBFIT, lam_laplacian=0,
         checkpoint_step=-1, error_step=1, vis_step=-1, check_approx=False,
         energy=energy, focustodetectordistance=focustodetectordistance,
@@ -150,7 +158,7 @@ def free(cl):
 
 
 ap = argparse.ArgumentParser()
-ap.add_argument('--scratch', default='/local/ssd/vnikitin/psf_e2e')
+ap.add_argument('--scratch', default=os.path.join(scratch_root(), 'psf_e2e'))
 opt = ap.parse_args()
 set_log_level('WARNING')
 os.makedirs(opt.scratch, exist_ok=True)

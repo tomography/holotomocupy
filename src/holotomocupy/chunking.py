@@ -107,11 +107,10 @@ class Chunking:
                         nonproper_inp += 1
                 proper_inp = len(inp_pads)
 
-                # Numpy non-proper outputs: auto-create a cupy scratch (uploaded from
-                # the current CPU value so read-modify-write patterns work), swap into
-                # out[], then D2H back after run() returns. Device-sync wraps the H2D
-                # and the post-run D2H because chunking uses non-blocking streams that
-                # don't implicitly sync with the per-thread default stream.
+                # Numpy non-proper outputs get a cupy scratch, uploaded from
+                # the current CPU value so read-modify-write works, and copied
+                # back after run().  Both copies are device-synced: the
+                # chunking streams are non-blocking.
                 np_out_refs = []   # list of (numpy_ref, cupy_scratch) pairs
                 out = list(out)
                 for kk in range(proper_out, proper_out + nonproper_out):
@@ -166,13 +165,11 @@ class Chunking:
         gpu_mem = self.gpu_mem
         stream  = self.stream
 
-        # The chunking streams are non-blocking, so they have NO ordering relation
-        # with the caller's stream -- which breaks CuPy's pool invariant that a
-        # block freed on stream A is safe to reissue on A. A caller leaving an
-        # unsynchronized kernel pending (`out += term.energy_local(prb)` drops the
-        # device scalar it still has to read) gets that block recycled into a
-        # chunked accumulator and overwritten mid-read. One event restores the
-        # pool's assumption. See tests/data_mask/probe_lap.py.
+        # The chunking streams are non-blocking, so they have no ordering
+        # relation with the caller's -- which breaks CuPy's pool invariant that
+        # a block freed on stream A is safe to reissue on A.  A caller with an
+        # unsynchronized kernel pending gets that block recycled into a chunked
+        # accumulator and overwritten mid-read (tests/data_mask/probe_lap.py).
         _ev = cp.cuda.Event(disable_timing=True)
         _ev.record(cp.cuda.get_current_stream())
         for s in stream:
@@ -275,10 +272,9 @@ class Chunking:
             )
 
         # All three stages of chunk j run on stream[j % 3], so h2d -> compute
-        # -> d2h is already stream-ordered. Only three hazards remain, and all
-        # three are events rather than a host synchronize() per step -- that
-        # barrier drained the device every iteration and cost 1.1-1.4x
-        # (tests/performance/bench_chunking.py).
+        # -> d2h is already ordered; the three remaining hazards are events,
+        # not a host synchronize() per step, which drained the device and cost
+        # 1.1-1.4x (tests/performance/bench_chunking.py).
         ev_p = [cp.cuda.Event(disable_timing=True) for _ in range(3)]
         ev_g = [cp.cuda.Event(disable_timing=True) for _ in range(3)]
         rec_p, rec_g = [False] * 3, [False] * 3

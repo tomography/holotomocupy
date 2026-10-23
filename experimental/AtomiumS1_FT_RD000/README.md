@@ -32,14 +32,13 @@ There is no master `<pfile>.nx`, so the link-table branch in
 used. All 124 NXtomo virtual sources fail to resolve — our eagle copies flatten
 the ESRF `<sample>` level — so `Layout` falls back from `nxvds` to **`ewoks`**:
 geometry from the NXtomo, frames from the EDFs. Both are expected, and
-[`preflight.py`](preflight.py) prints them rather than letting them pass
-silently. Frames were spot-checked non-zero with
-[`../AtomiumS1_HT_RD300/check_frames_nonzero.py`](../AtomiumS1_HT_RD300/check_frames_nonzero.py);
-`preflight.py` deliberately reads none.
+`Layout` logs them rather than letting them pass silently. Frames were
+spot-checked non-zero with
+[`../AtomiumS1_HT_RD300/check_frames_nonzero.py`](../AtomiumS1_HT_RD300/check_frames_nonzero.py).
 
 **There is no shift table**, and that is correct rather than a missing file:
 zero displacement was commanded, so the piezo never moved and ESRF wrote
-nothing. `preflight.py` recognises the RD000 case by name and says so:
+nothing. Step 3 warns and substitutes zeros:
 
 ```
 WARNING: plane 1: no shift table at .../..._0001.txt
@@ -88,9 +87,10 @@ the simplest configuration in the sweep:
 So `shifts.png` is flat apart from the axis, and that is the correct result —
 not a sign the figure failed.
 
-**`motion_src=none`.** Sample drift is *not* estimated in step 3; step 7 fits
-it out of a finished volume instead and writes `correct_correct3D_extra.txt`,
-which **step 6** applies. The retake-based estimator in
+**`motion_src=none`.** Sample drift is *not* estimated from the retakes; step
+7 fits it out of a finished volume instead and writes
+`drift_round{1,2}/correct_correct3D_extra.txt`, which `steps15` folds back into
+`cshifts_final` as a **step-3** term on a `start_step=3` re-run. The retake-based estimator in
 [`estimate_quali_motion.py`](estimate_quali_motion.py) is still present and
 `motion_src=quali` switches it on, but **it does not work and must be left
 off** — on raw ID16A frames the correlation is pinned to zero lag out to
@@ -109,56 +109,149 @@ nothing checks automatically.
 ## Running it
 
 ```bash
-qsub polaris_run.sh           # 2 nodes, 18 h, preemptable: the full two-pass ladder
+qsub polaris_run.sh           # 24 nodes, 3 h -- ONE of four submissions, see below
 ```
 
-[`preflight.py`](preflight.py) runs first and fails the job on a half-copied
-scan — `Layout` infers `ndist` by globbing `{pfile}_[0-9]_/`, so a scan caught
-mid-copy would otherwise reconstruct at the wrong number of planes with no
-error anywhere. It also checks frame counts, `.info` agreement and the geometry
-cross-check.
+Check the scan is fully copied before submitting: `Layout` infers `ndist` by
+globbing `{pfile}_[0-9]_/`, so a scan caught mid-copy reconstructs at the wrong
+number of planes with no error anywhere. Read back the `ndist` and frame counts
+`Layout` logs at the top of the job.
 
-### The two-pass ladder
+### The eight stages — a two-round drift loop, then the production ladder
 
 ```
-PASS 1   steps15
-         step6  config_step6_bin2_nopos.conf   iter    0 -> 1024   lam_laplacian 5e-5
-         step6  config_step6_bin1_nopos.conf   iter 1024 -> 1280   lam_laplacian 2.5e-5
-STEP 7   step7  config_step6_bin1_nopos.conf   --iter 1280 --bin 1
-         -> correct_correct3D_extra.txt, next to the configs
-PASS 2   step6  config_step6_bin2.conf         iter    0 -> 1024   <- applies the correction
-         step6  config_step6_bin1.conf         iter 1024 -> 1280
-         step6  config_step6_bin0.conf         iter 1280 -> 1536   lam_laplacian 0
+s1  steps15  config_steps15.conf           start_step=1, no drift term
+s2  step6    *_bin2_nopos1.conf            iter    0 ->  512   positions frozen
+s3  step7    *_bin2_nopos1.conf   --iter 512  --bin 1 --nslice 256 --ntheta 1500
+             -> drift_round1/correct_correct3D_extra.txt
+s4  steps15  config_steps15_extra1.conf    start_step=3, + round 1
+s5  step6    *_bin2_nopos2.conf            iter    0 -> 1024   positions frozen
+    step6    *_bin1_nopos2.conf            iter 1024 -> 1280   positions frozen
+s6  step7    *_bin1_nopos2.conf   --iter 1280 --bin 1 --nslice 512
+             -> drift_round2/correct_correct3D_extra.txt
+s7  steps15  config_steps15_extra2.conf    start_step=3, + rounds 1 AND 2
+s8  step6    config_step6_bin2.conf        iter    0 -> 1024   POSITIONS FREE
+    step6    config_step6_bin1.conf        iter 1024 -> 1280
+    step6    config_step6_bin0.conf        iter 1280 -> 1536   lam_laplacian 0
 ```
 
-`_nopos` is pass 1's own set of configs, and it differs from pass 2's in
-exactly three keys: `rho=1.0,0.00625,0,0.0` (the third component is the
-position direction, so **positions are frozen**), `correct3d_extra=0`, and a
-`path_out` of `*_rec6_paper_nopos` rather than `*_rec6_paper`. Pass 1 therefore
-produces a volume whose drift has *not* been refined away, which is what step 7
-needs in order to measure that drift; the two trees do not collide.
+#### Why the drift goes in at step 3
 
-Two passes because step 7's per-angle drift is only read at **bin 2** — the one
-rung with `start_iter=0`, where `Reader.read_pos` adds it to `cshifts_final`.
-bin 1 and bin 0 inherit it through the checkpoint; re-adding would double count.
-The same three configs serve both passes: `find_latest_checkpoint` returns
-`None` whenever `start_iter=0`, so pass 2's bin 2 ignores what pass 1 left and
-re-seeds from the step-5 Paganin+FBP volume. During pass 1 the correction file
-does not exist yet, so bin 2 logs "positions unchanged" and skips it.
+Step 7 fits the per-angle drift out of a finished volume. It used to hand the
+file to **step 6**, which added it to the positions in its forward model — but
+step 4's binned data, step 4b's measured rotation axis and step 5's Paganin+FBP
+**seed volume** were all still built from drift-blurred projections. The
+positions were corrected and the volume they were fitted against was not.
 
-### Re-submitting a finished run silently loses work
+Folding it into `cshifts_final` in **step 3** fixes every consumer at once,
+which is why stages 4 and 7 re-run `steps15.py` with `start_step=3` rather than
+editing a step-6 config. `start_step=3` re-runs steps 3, 4, 4b and 5 and skips
+the EDF conversion, which has not changed. Nothing is cached: step 4b
+re-measures the axis against the new shifts each time, which is what you want —
+it measures a *residual*.
 
-On a second submission `correct_correct3D_extra.txt` already exists, so pass 1
-applies it; step 7 then re-measures from an already-corrected volume and
-**overwrites** the file with the residual. Step 6 *adds* the file to
-`cshifts_final` rather than accumulating, so the original correction is lost,
-not doubled — the second run is worse than the first and nothing errors.
+The step-6 side of this is **gone**, not switched off:
+`Reader.read_correct3d_extra` and the `correct3d_extra` config key were deleted.
+A config that still sets `correct3d_extra=1` next to a real file is a hard
+`SystemExit`, so nothing can quietly drop a correction.
 
-`polaris_run.sh` refuses to start pass 1 when the file is present. After a
-mid-pass-2 preemption, moving the file aside is the **wrong** answer: comment
-out pass 1 and step 7 and resubmit pass 2 alone. Resume itself is manual —
-`find_latest_checkpoint` globs `checkpoint_*{start_iter:04}.h5`, so set
-`start_iter` to the highest checkpoint on disk by hand.
+#### The rounds accumulate — they do not replace
+
+Once round 1's correction is in the data, round 2's step 7 measures only what is
+**left**. So `config_steps15_extra2.conf` names *both* files and `steps15` sums
+them; dropping round 1 there would silently undo it. That is also why each round
+has its own `path_out` (`_rec6_paper_nopos1`, `_rec6_paper_nopos2`) and its own
+`drift_roundN/`: nothing overwrites the volume an earlier fit came from, and
+re-running one round is cheap and safe. `conv_bin*.csv` is written with
+`to_csv(index=False)` — overwrite, not append — so a shared tree would lose the
+earlier round's convergence history too.
+
+Round 1 is deliberately cheap: 513 bin-2 iterations and a coarse step-7 search.
+Its job is to get the bulk of the drift out of the way, not to be accurate.
+
+#### Why the positions are frozen in both rounds
+
+`rho=1.0,0.00625,0,0.0` — the third component is the position direction, so
+`gradpos` is identically zero and nothing moves. `step7.py`'s own docstring
+warns that a volume "was reconstructed with the shifts already in place, so on
+a converged reconstruction part of what comes out is the metric's own bias". A
+position-frozen volume removes that confound. Only stage 8 lets the positions
+go, with the original `rho[2]`.
+
+#### Step 7's flags
+
+`--bin` downsamples **relative to the checkpoint**, not absolutely. At s3 the
+checkpoint is bin 2 (1024³) so `--bin 1` searches on a 512 grid; at s6 it is
+bin 1 (2048³) so the same `--bin 1` gives 1024. The z axis halves with it,
+which is why `--nslice` is 256 at s3 and 512 at s6: both are the same physical
+half-volume. That matters because `read_slab` takes a **centred** slab and the
+sample is not centred in z — per-slice std in the 0.8 R cylinder peaks at z
+576/640/664/608 for RD000/025/100/300, so a narrower window misses RD025's and
+RD100's cores. The written file is in `correct3d_bin` px whatever grid the
+search ran on, so none of this changes the units.
+
+### It does not fit in one job
+
+Four submissions of `polaris_run.sh`; the `# [sN]` prefixes mark which stage a
+line belongs to, so switching submission means commenting one group out and
+uncommenting the next.
+
+| submission | stages | estimate |
+|---|---|---|
+| A | s1 s2 s3 s4 | ~1 h 40 |
+| B | s5 s6 s7 | ~1 h 45 |
+| C | s8 bin 2 + bin 1 | ~1 h |
+| D | s8 bin 0 | **~3 h 15 — does not fit, by ~15 min** |
+
+**Bin 0 costs 42–44 s/iter at 24 nodes, plus ~13 min of startup.** Measured
+from consecutive checkpoint mtimes across a full 3 h job, 2026-10-13: six
+successive 32-iteration windows of 1346–1369 s on RD000's baseline (42.1–42.8
+s/iter) and 1387–1403 s on RD025's psf12 arm (43.3–43.8). So D's 257
+iterations are **~3 h 04 of compute**, which overruns the 2:59 `small` cap
+only just. In practice each arm reached **iter 1472–1504 of 1536** before the
+wall. **Expect D to be killed with exit −29 and resume it** by setting
+`start_iter` to the highest checkpoint on disk; the second job needs under an
+hour. A checkpoint carries obj + probe + pos + tp, so only CG's history is
+lost.
+
+> Two earlier numbers here were wrong, in the same way, and both are worth
+> knowing about because the trap is easy to fall into twice.
+>
+> - "~2 h 05 — 257 iters at 28.8 s, job 7728911" was wrong twice over:
+>   7728911 is an **`AtomiumS1_HT_RD025`** job (ntheta 4000, not FT's 12000),
+>   and its `28.8sec` is the one-off line printed right after loading the
+>   checkpoint, not a per-iteration cost. The two errors nearly cancelled.
+> - "~71 s/iter, so ~5 h 20" was wrong by 1.65x. It divided the **first** 32
+>   iterations of jobs 7735768 / 7734402 / 7734476 / 7735453 (2174–2401 s) by
+>   32 — but that window also contains job startup and data loading. Subtract
+>   the steady-state 1357 s and what is left, ~817 s, is exactly the ~13 min
+>   of startup.
+>
+> Both are the same mistake: **timing a window without checking what else is
+> inside it.** Measure the rate from the *interval between consecutive
+> checkpoints* in mid-run, never from the first window or from a single line.
+
+A and B are still scaled, not measured — from "step 7 + bin 2 + bin 1 ≈ 2 h" on
+the old two-pass script, so watch the first run. C and D are separate because
+together they overrun the 3 h cap, which is what killed jobs 7728920/22/25/42
+on 2026-10-10.
+
+D has two arms sharing one `# [s8d]` / `# [s8d12]` split: the baseline
+(`config_step6_bin0.conf`, `psf_sigma=0`) and the PSF arm
+(`config_step6_psf12_bin0.conf`, `psf_sigma=1.2`), seeded from the same
+`checkpoint_1280.h5`. Submit one, flip the tags, submit the other — PBS
+snapshots the script at `qsub` time, so editing it afterwards does not disturb
+a job already queued.
+
+Resume within a stage is manual: `find_latest_checkpoint` globs
+`checkpoint_*{start_iter:04}.h5`, so set `start_iter` to the highest checkpoint
+on disk by hand.
+
+### Disk
+
+`checkpoint_step=32` and checkpoints are **never pruned**. Round 1 ≈ 146 GB
+(17 × 8.6 GB), round 2 ≈ 834 GB (33 × 8.6 + 8 × 68.7), and the production
+ladder ≈ 834 GB plus ~4.9 TB of bin-0 checkpoints (9 × 550 GB).
 
 ## Differences from the FT_RD300 configs
 
@@ -177,4 +270,4 @@ whole point is that only the displacement amplitude varies.
 | rhapp | zero by construction at `ndist=1` |
 | motion | **none** — `motion_src=none`; step 7 owns the whole drift |
 | axis | measured at step 4b; `rotation_center_shift=0` everywhere |
-| correct3d | not a step-3 term; step 7 writes `correct_correct3D_extra.txt` and step 6 applies it |
+| correct3d | a **step-3** term: step 7 writes `drift_round{1,2}/correct_correct3D_extra.txt` and `steps15` folds it into `cshifts_final` (`correct3d_extra_files`) |

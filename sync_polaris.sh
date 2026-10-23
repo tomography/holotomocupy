@@ -53,11 +53,18 @@ EXCLUDES=(
 # Polaris, so --delete would destroy them, but when a copy does exist here it
 # should still be sent.  `P` keeps the receiver's file when we have none.
 # (Learned the hard way: a sync deleted a finished step7 answer for Y350c.)
+# `correct_correct3D*`, not `*.txt`: the old polaris_run.sh archived a finished
+# answer as correct_correct3D_extra.txt.<timestamp>, which the .txt rule does
+# not match -- a sync would have deleted five of them.
 PROTECT=(
-    -f 'P correct_correct3D*.txt'
+    -f 'P correct_correct3D*'
+    -f 'P drift_round*/'
     -f 'P step7_it*'
     -f 'P conv*.csv'
     -f 'P shifts.png'
+    # cuFFTDx JIT output, built there for sm80 and possibly mapped by a running
+    # job.  Keep theirs, send none of ours: each side builds its own.
+    -f 'P *.so'
 )
 
 DRY=()

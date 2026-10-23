@@ -6,10 +6,9 @@ Do the frames actually contain data?  One read per plane, across all scans.
 
 A ONE-OFF DIAGNOSTIC, not part of the pipeline.
 
-WHY.  preflight.py checks directory listings and .info sidecars and says so --
-"no frames read".  That leaves one failure it cannot see: on the eagle copies
-the <sample> level of the ESRF tree is missing, so an NXtomo virtual source
-can point at nothing and read back as SILENT ZEROS rather than erroring.
+WHY.  On the eagle copies the <sample> level of the ESRF tree is missing, so
+an NXtomo virtual source can point at nothing and read back as SILENT ZEROS
+rather than erroring.
 Layout falls back to the EDFs when the sources do not resolve, but nothing
 confirms the bytes that come out are not zero.  Six of the queued jobs would
 run 18 h on an all-zero stack before anyone noticed.
