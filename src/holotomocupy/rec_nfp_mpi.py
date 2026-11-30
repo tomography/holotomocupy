@@ -402,7 +402,7 @@ class RecNFP:
         # proj stays at whatever it was; prb and (when free) pos get searched.
         history = {}
         for idx, name in ((1, 'prb'), (2, 'pos')):
-            if base[idx] > 0:
+            if base[idx] > 0 and self.rho_sq[name] > 0:
                 base[idx], history[name] = _coord(base, idx, name, base[idx])
             else:
                 history[name] = []      # frozen: nothing to scale
@@ -453,12 +453,16 @@ class RecNFP:
         """Step size: alpha = top / bottom with top = -<grad, eta>/rho_sq (probe & proj
         contributions only on rank 0 since they're replicated), bottom = <eta, H·eta>."""
         with nvtx.annotate(":::BH:calc_alpha"):
-            top = -self.redot_batch(grads['pos'], etas['pos']) / self.rho_sq['pos']
+            if self.rho_sq['pos']>0:
+                top = -self.redot_batch(grads['pos'], etas['pos']) / self.rho_sq['pos']
+            else: 
+                top = 0
             if self.rank == 0:
                 for v in self._var_names:
                     if v == 'pos':
                         continue
-                    top -= self.redot_batch(grads[v], etas[v]) / self.rho_sq[v]
+                    if self.rho_sq[v] > 0:
+                        top -= self.redot_batch(grads[v], etas[v]) / self.rho_sq[v]
             bottom = self.hessian(vars, etas, etas)
             top, bottom = self.allreduce2(top, bottom)
             return top / bottom
@@ -604,7 +608,7 @@ class RecNFP:
         top = 0.0
         for v in self._var_names:
             self.linear_batch(etas[v], grads[v], beta, -1)
-            if v == 'pos' or self.rank == 0:      # prb/proj are replicated
+            if (v == 'pos' or self.rank == 0) and self.rho_sq[v]>0:      # prb/proj are replicated
                 top -= self.redot_batch(grads[v], etas[v]) / self.rho_sq[v]
         top, = self.allreduce_scalars(top)
 
