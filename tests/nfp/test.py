@@ -46,7 +46,7 @@ path_out        = '/data2/vnikitin/tmp/test_nfp_results'
 niter           = 513
 nchunk          = 8
 checkpoint_step = 32          # save tiff + (optional) h5 every N iters
-error_step      = 32          # log error every N iters
+error_step      = 16          # log error every N iters
 rho             = [1, 2, 0.1] # gradient step-size scales for [proj, prb, pos]
 photons         = None         # mean photons per pixel for Poisson noise; None to disable
 # Detector PSF as one Gaussian on the detector intensity,
@@ -59,7 +59,7 @@ psf_sigma       = 0.0
 # shift theorem, exact but PERIODIC -- nobj must clear n + 2*max|pos|, which
 # the nobj below does).  'fft' is what the position refinement wants: the
 # B-spline stencil's kernel error biases the position gradient.
-shift_type      = 'cubic'
+shift_type      = 'fft'
 
 comm = MPI.COMM_WORLD
 rank = comm.Get_rank()
@@ -181,6 +181,9 @@ rec_args = SimpleNamespace(
     shift_type              = shift_type,
     path_out                = path_out,
     comm                    = comm,
+    estimate_rho            = True,
+    rho_estimate_niter = 17,
+    rho_trial_error_step = -1
 )
 
 cl = RecNFP(rec_args)
