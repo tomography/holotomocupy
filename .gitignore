@@ -245,3 +245,6 @@ tests/disp_study/
 
 # Cross-arm result tables and figures, regenerated from the job logs
 experimental/AtomiumS1_results/
+experimental/*
+tests/cond_study
+.*

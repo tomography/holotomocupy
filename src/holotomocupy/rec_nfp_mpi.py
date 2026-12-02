@@ -13,8 +13,9 @@ from .shift import Shift
 from .shift_fft import ShiftFFT
 from .chunking import Chunking
 from .utils import (make_pinned, mshow, mshow_polar, mshow_pos, redot,
-                    reprod, timer, write_tiff)
+                    reprod, timer, write_tiff, log_params)
 from .mpi_functions import MPIClass
+from . import rho_search
 from .psf import psf_taps, psf_blur
 from .logger_config import logger
 
@@ -74,6 +75,10 @@ class RecNFP:
         magnification = self.focustodetectordistance / z1
         distance      = z1 * z2 / self.focustodetectordistance
         voxelsize     = self.detector_pixelsize / magnification
+        derived = dict(
+            wavelength=wavelength, z2=z2, magnification=magnification,
+            distance=distance, voxelsize=voxelsize,
+            fresnel_number=voxelsize**2 / (wavelength * distance))
 
         self.rho_sq = {
             'proj': args.rho[0]**2,
@@ -82,7 +87,7 @@ class RecNFP:
         }
 
         # args.estimate_rho asks for a coordinate search on rho[prb, pos]
-        # before the real loop (estimate_rho_coord).  Defaults keep every
+        # before the real loop (rho_search).  Defaults keep every
         # caller that predates the knob on the fixed-rho path.
         if not hasattr(self, 'estimate_rho'):
             self.estimate_rho = False
@@ -141,6 +146,16 @@ class RecNFP:
         self.allreduce2   = self.cl_mpi.allreduce2
         self.allreduce_scalars = self.cl_mpi.allreduce_scalars
 
+        if self.rank == 0:
+            derived.update(
+                mpi_ranks=self.cl_mpi.size, local_ntheta=self.local_ntheta,
+                gpu_batch=self.gpu_batch, shift_type=self.shift_type,
+                model=self.model, psf_sigma=self.psf_sigma,
+                rho_sq=self.rho_sq, estimate_rho=self.estimate_rho,
+                rho_estimate_niter=self.rho_estimate_niter,
+                rho_trial_error_step=self.rho_trial_error_step)
+            log_params("RecNFP parameters", vars(args), derived)
+
     def alloc_arrays(self):
         self.vars = {
             'prb':  cp.empty([self.nz, self.n],       dtype='complex64'),
@@ -159,151 +174,128 @@ class RecNFP:
         grads = self.grads
         etas  = self.etas
 
+        if getattr(self, 'inspect_data', True):
+            self.report_data()
+
         self.precalc(vars)
         self.error_debug(vars, -1)
 
-        if self.estimate_rho:
-            self.estimate_rho_coord(vars, grads, etas,
-                                    niter_trial=self.rho_estimate_niter)
+        # rho[prb] = rho[pos] = 0 leaves nothing to search (proj is the reference)
+        if self.estimate_rho and (self.rho_sq['prb'] > 0 or self.rho_sq['pos'] > 0):
+            rho_search.estimate_rho(
+                self, vars, grads, etas, ('proj', 'prb', 'pos'),
+                lambda: self.min(vars['prb'], vars['proj'], vars['pos']),
+                ["iter", "err", "time"], self.rho_estimate_niter)
 
-        self._iterate(vars, grads, etas, writer)
+        self.iterate(vars, grads, etas, writer)
         return vars
 
-    def _iterate(self, vars, grads, etas, writer=None):
+    def report_data(self):
+        """Log a data-quality report; returns the flags on rank 0, None elsewhere."""
+        from mpi4py import MPI
+        import cupyx.scipy.ndimage as ndi
+
+        k_out = getattr(self, 'data_outlier_k', 5.0)
+        k_pix = getattr(self, 'data_pixel_k', 8.0)
+        nloc = self.local_ntheta
+        npix = self.nz * self.n
+        st = np.zeros([nloc, 6], dtype='float64')
+        sum_img = cp.zeros([self.nz, self.n], dtype='float64')
+        cnt_img = cp.zeros([self.nz, self.n], dtype='float64')
+        step = max(1, self.nchunk)
+        for k in range(0, nloc, step):
+            d = cp.asarray(self.data[k:k + step])
+            fin = cp.isfinite(d)
+            cnt = cp.maximum(fin.sum(axis=(1, 2)), 1)
+            d0 = cp.where(fin, d, 0).astype('float64')
+            mean = d0.sum(axis=(1, 2)) / cnt
+            var = (cp.where(fin, d0 - mean[:, None, None], 0)**2).sum(axis=(1, 2)) / cnt
+            st[k:k + step, 0] = mean.get()
+            st[k:k + step, 1] = cp.sqrt(var).get()
+            st[k:k + step, 2] = cp.where(fin, d, cp.inf).min(axis=(1, 2)).get()
+            st[k:k + step, 3] = cp.where(fin, d, -cp.inf).max(axis=(1, 2)).get()
+            st[k:k + step, 4] = (npix - fin.sum(axis=(1, 2))).get()
+            st[k:k + step, 5] = (fin & (d <= 0)).sum(axis=(1, 2)).get()
+            sum_img += d0.sum(axis=0)
+            cnt_img += fin.sum(axis=0)
+            del d, fin, d0
+
+        comm = self.cl_mpi.comm
+        all_st = comm.gather(st, root=0)
+        sum_np = np.stack([sum_img.get(), cnt_img.get()])
+        tot_img = np.zeros_like(sum_np) if self.rank == 0 else None
+        comm.Reduce(sum_np, tot_img, op=MPI.SUM, root=0)
+        del sum_img, cnt_img
+        if self.rank != 0:
+            return None
+
+        st = np.concatenate(all_st, axis=0)
+        mean, std, dmin, dmax, nonfin, nonpos = st.T
+        contrast = std / np.where(mean != 0, mean, np.nan)
+        idx = np.arange(len(st))
+
+        def _robust_z(x):
+            med = np.nanmedian(x)
+            mad = 1.4826 * np.nanmedian(np.abs(x - med))
+            return np.abs(x - med) / mad if mad > 0 else np.zeros_like(x)
+
+        def _ids(mask, cap=20):
+            ii = idx[mask]
+            s = ", ".join(map(str, ii[:cap]))
+            return s + (f", ... (+{len(ii) - cap})" if len(ii) > cap else "")
+
+        bad_frame = (_robust_z(mean) > k_out) | (_robust_z(contrast) > k_out)
+
+        mimg = cp.asarray(tot_img[0] / np.maximum(tot_img[1], 1), dtype='float32')
+        resid = mimg - ndi.median_filter(mimg, size=5)
+        z = (resid - cp.median(resid)) / (1.4826 * cp.median(cp.abs(resid - cp.median(resid))) + 1e-30)
+        hot = (z > k_pix).get()
+        dead = (z < -k_pix).get()
+
+        lines = [
+            f"data quality ({len(st)} frames, {self.nz}x{self.n} px):",
+            f"  mean      : {np.nanmean(mean):.4g}  (frames {np.nanmin(mean):.4g} .. "
+            f"{np.nanmax(mean):.4g}, rel. spread {np.nanstd(mean) / np.nanmean(mean):.2%})",
+            f"  contrast  : median {np.nanmedian(contrast):.4g}  "
+            f"(frames {np.nanmin(contrast):.4g} .. {np.nanmax(contrast):.4g})",
+            f"  range     : {np.nanmin(dmin):.4g} .. {np.nanmax(dmax):.4g}",
+            f"  hot/dead  : {int(hot.sum())} / {int(dead.sum())} px "
+            f"(> {k_pix:g} sigma vs 5x5 median of the mean image)",
+            f"  outliers  : {int(bad_frame.sum())} frame(s) (> {k_out:g} robust sigma)",
+        ]
+        logger.info("\n".join(lines))
+
+        gmean = float(np.nanmean(mean))
+        not_normalized = not (0.5 < gmean < 2.0)
+        if not_normalized:
+            logger.warning(f"data: mean {gmean:.4g} is not ~1, data not normalized?")
+        if nonfin.sum() > 0:
+            logger.error(f"data: {int(nonfin.sum())} NaN/Inf pixels in "
+                         f"{int((nonfin > 0).sum())} frame(s): {_ids(nonfin > 0)} "
+                         f"-- err will be NaN")
+        if nonpos.sum() > 0:
+            logger.warning(f"data: {int(nonpos.sum())} pixels <= 0 in "
+                           f"{int((nonpos > 0).sum())} frame(s): {_ids(nonpos > 0)}")
+        if bad_frame.any():
+            logger.warning(f"data: outlier frames (theta index): {_ids(bad_frame)}")
+        if hot.any() or dead.any():
+            yx = np.argwhere(hot | dead)[:10]
+            logger.warning(f"data: hot/dead pixels (y, x), first {len(yx)}: "
+                           f"{', '.join(f'({y},{x})' for y, x in yx)}")
+
+        return dict(nonfinite_frames=idx[nonfin > 0], nonpos_frames=idx[nonpos > 0],
+                    outlier_frames=idx[bad_frame], hot_pixels=np.argwhere(hot),
+                    dead_pixels=np.argwhere(dead), not_normalized=not_normalized)
+
+    def iterate(self, vars, grads, etas, writer=None):
         """Main BH iteration loop. Assumes precalc() has already run."""
         self.time_start = time.time()
         for i in range(self.start_iter, self.niter):
             with nvtx.annotate(f"::BH:nfp:{i}"):
                 self.compute_gradient(vars, grads)
-                if getattr(self, 'fused_hessian', True):
-                    alpha = self._compute_step_fused(vars, grads, etas, i)
-                else:                      # the old three-sweep path
-                    self.compute_beta(vars, grads, etas, i)
-                    alpha = self.compute_alpha(vars, grads, etas)
+                alpha = self.compute_step(vars, grads, etas, i)
                 self.apply_step(vars, etas, alpha)
                 self.log_iter(vars, i, writer)
-
-    def estimate_rho_coord(self, vars, grads, etas, niter_trial=16, max_extend=8):
-        """Coordinate search on rho[prb, pos], as Rec.estimate_rho_coord.
-
-        rho here is [proj, prb, pos] with no `tp`; `proj` is the reference
-        scale and is left alone, exactly as `obj` is in the 3-D search.
-        Scores come from self.min(), which allreduces, so every rank walks the
-        same branches and the search needs no collective of its own.
-        """
-        snap_vars       = {k: v.copy() for k, v in vars.items()}
-        snap_table      = self.table.copy()
-        snap_start_iter = self.start_iter
-        snap_niter      = self.niter
-        snap_error_step = self.error_step
-        snap_ckpt_step  = self.checkpoint_step
-
-        # Silence trial logging / disable checkpoint writes for the duration.
-        self.niter           = niter_trial
-        self.start_iter      = 0
-        # Trials are silent by default; rho_trial_error_step=N logs the error
-        # every N iterations inside each trial, which is the only way to see
-        # whether a bad score is a slow descent or a first-step blow-up.
-        self.error_step      = int(self.rho_trial_error_step)
-        self.checkpoint_step = -1
-
-        def _reset_trial():
-            for k, v in vars.items():
-                v[:] = snap_vars[k]
-            for buf in grads.values(): buf[:] = 0
-            for buf in etas.values():  buf[:] = 0
-            self.table      = pd.DataFrame(columns=["iter", "err", "time"])
-            self.start_iter = 0
-
-        def _run_trial(rho_vec):
-            _reset_trial()
-            self.rho_sq = {'proj': rho_vec[0]**2, 'prb': rho_vec[1]**2,
-                           'pos':  rho_vec[2]**2}
-            try:
-                self._iterate(vars, grads, etas, writer=None)
-                err = float(self.min(vars['prb'], vars['proj'], vars['pos']))
-                if not np.isfinite(err):
-                    err = float('inf')
-            except Exception as e:
-                if self.rank == 0:
-                    logger.warning(f'rho trial {rho_vec} crashed '
-                                   f'({type(e).__name__}: {e}) -> err=inf')
-                err = float('inf')
-            return err
-
-        # Errors keyed by the full rho vector, shared across coordinates: the
-        # winner of prb is exactly the centre probe of pos, so without this the
-        # switch re-runs a trial it already has.
-        trial_cache = {}
-
-        def _coord(base, idx, name, init):
-            seen = {}
-            def probe(val):
-                rv  = list(base); rv[idx] = val
-                key = tuple(rv)
-                if key in trial_cache:
-                    e = trial_cache[key]
-                    seen.setdefault(val, e)
-                    if self.rank == 0:
-                        logger.warning(f'  {name}={val:g}  err={e:.4e} (cached)')
-                    return e
-                e = _run_trial(rv)
-                trial_cache[key] = e
-                seen[val] = e
-                if self.rank == 0:
-                    logger.warning(f'  {name}={val:g}  err={e:.4e}')
-                return e
-            e_c  = probe(init)
-            e_up = probe(init * 2)
-            e_dn = probe(init / 2)
-            if e_c <= e_up and e_c <= e_dn:
-                best = init
-            elif e_up < e_dn:
-                cur_v, cur_e = init * 2, e_up
-                for _ in range(max_extend):
-                    nxt = cur_v * 2
-                    e_nxt = probe(nxt)
-                    if e_nxt >= cur_e: break
-                    cur_v, cur_e = nxt, e_nxt
-                best = cur_v
-            else:
-                cur_v, cur_e = init / 2, e_dn
-                for _ in range(max_extend):
-                    nxt = cur_v / 2
-                    e_nxt = probe(nxt)
-                    if e_nxt >= cur_e: break
-                    cur_v, cur_e = nxt, e_nxt
-                best = cur_v
-            if self.rank == 0:
-                logger.warning(f'  -> best {name}={best:g}')
-            return best, sorted(seen.items())
-
-        base = [float(np.sqrt(self.rho_sq[k])) for k in ('proj', 'prb', 'pos')]
-        if self.rank == 0:
-            logger.warning(f'estimate_rho_coord: start from {base}, '
-                           f'niter_trial={niter_trial}')
-
-        # proj stays at whatever it was; prb and (when free) pos get searched.
-        history = {}
-        for idx, name in ((1, 'prb'), (2, 'pos')):
-            if base[idx] > 0:
-                base[idx], history[name] = _coord(base, idx, name, base[idx])
-            else:
-                history[name] = []      # frozen: nothing to scale
-
-        # Restore state so the outer BH loop starts clean.
-        _reset_trial()
-        self.table           = snap_table
-        self.start_iter      = snap_start_iter
-        self.niter           = snap_niter
-        self.error_step      = snap_error_step
-        self.checkpoint_step = snap_ckpt_step
-
-        self.rho_sq = {'proj': base[0]**2, 'prb': base[1]**2, 'pos': base[2]**2}
-        self.rho    = list(base)
-        if self.rank == 0:
-            logger.warning(f'estimate_rho_coord: final rho = {base}')
-        return history
 
     def precalc(self, vars):
         """One-time setup at the start of BH: snapshot initial positions."""
@@ -317,36 +309,6 @@ class RecNFP:
         for v in self._var_names:
             self.mulc_batch(grads[v], grads[v], self.rho_sq[v])
 
-    def compute_beta(self, vars, grads, etas, i):
-        """Update etas in place: first iter is pure steepest descent (etas = -grads);
-        subsequent iters apply etas = beta*etas - grads with the CG coefficient."""
-        if i == self.start_iter:
-            for v in self._var_names:
-                self.mulc_batch(etas[v], grads[v], -1)
-            return
-        with nvtx.annotate(":::BH:calc beta"):
-            top, bottom = self.allreduce2(
-                self.hessian(vars, grads, etas),
-                self.hessian(vars, etas,  etas),
-            )
-            beta = top / bottom
-            for v in self._var_names:
-                self.linear_batch(etas[v], grads[v], beta, -1)
-
-    def compute_alpha(self, vars, grads, etas):
-        """Step size: alpha = top / bottom with top = -<grad, eta>/rho_sq (probe & proj
-        contributions only on rank 0 since they're replicated), bottom = <eta, H·eta>."""
-        with nvtx.annotate(":::BH:calc_alpha"):
-            top = -self.redot_batch(grads['pos'], etas['pos']) / self.rho_sq['pos']
-            if self.rank == 0:
-                for v in self._var_names:
-                    if v == 'pos':
-                        continue
-                    top -= self.redot_batch(grads[v], etas[v]) / self.rho_sq[v]
-            bottom = self.hessian(vars, etas, etas)
-            top, bottom = self.allreduce2(top, bottom)
-            return top / bottom
-
     def apply_step(self, vars, etas, alpha):
         """var ← var + alpha·eta for every variable."""
         for v in self._var_names:
@@ -358,46 +320,6 @@ class RecNFP:
             self.error_debug(vars, i)
         with nvtx.annotate(":::BH:vis_debug", color='gray'):
             self.vis_debug(vars, i, writer)
-
-    def hessian(self, vars, grads, etas):
-        return self.hessian_cascade(vars, grads, etas)
-
-    @timer
-    def hessian_cascade(self, vars, grads, etas):
-        out = cp.zeros(1, dtype="float32")
-
-        @self.gpu_batch(axis_out=0, axis_inp=0, nout=1)
-        def _hessian_cascade(
-            self, out, d,
-            x2, y2, z2,   # pos  — proper (theta-distributed)
-            x0, y0, z0,   # prb  — non-proper gpu
-            x1, y1, z1,   # proj — non-proper gpu
-        ):
-            self.cl_shift.coeff_cache_reset()
-            x = [x0, x1, x2]
-            y = [y0, y1, y2]
-            z = [z0, z1, z2]
-            w = [None, None, None]
-            y_is_z = y[0] is z[0]
-
-            for id in range(1, len(self.F))[::-1]:
-                w = self.d2F_dF[id](x, y, z, w)
-                fx, y = self.dF[id](x, y)
-                if y_is_z:
-                    z = y
-                else:
-                    z = self.dF[id](x, z, return_x=False)
-                x = fx
-
-            out[:] += self.d2F_dF[0](x, y, z, w, d)
-
-        _hessian_cascade(
-            self, out, self.data,
-            vars["pos"],  grads["pos"],  etas["pos"],
-            vars["prb"],  grads["prb"],  etas["prb"],
-            vars["proj"], grads["proj"], etas["proj"],
-        )
-        return out[0].get()
 
     def hessian3(self, vars, grads, etas):
         """{B(g,g), B(g,e), B(e,e)} from ONE cascade sweep.
@@ -455,15 +377,8 @@ class RecNFP:
         h = out.get()
         return float(h[0]), float(h[1]), float(h[2])
 
-    def _compute_step_fused(self, vars, grads, etas, i):
-        """beta, the etas update and alpha from ONE sweep instead of three.
-
-        Same algebra as the three-sweep path: with eta_new = beta*eta - g,
-            B(eta_new, eta_new) = beta^2 B(e,e) - 2 beta B(g,e) + B(g,g)
-        so the two ratios come out of {Qgg, Bge, Qee}.  `check_fused_hessian`
-        re-measures both the classic way and logs the difference.
-        """
-        check = getattr(self, 'check_fused_hessian', False)
+    def compute_step(self, vars, grads, etas, i):
+        """One CG step from a single sweep, as Rec.compute_step."""
         Qgg, Bge, Qee = self.allreduce_scalars(*self.hessian3(vars, grads, etas))
 
         # First iteration is steepest descent: etas is zero, so Bge = Qee = 0
@@ -471,28 +386,24 @@ class RecNFP:
         # beta at 0, a valid CG restart -- off by default because beta really
         # is negative on most iterations here, so turning it on changes the
         # ALGORITHM rather than matching the three-sweep path.
-        beta = 0.0 if i == self.start_iter else Bge / Qee
+        beta = 0.0 if i == self.start_iter or Qee == 0.0 else Bge / Qee
         if getattr(self, 'powell_restart', False):
             beta = max(beta, 0.0)
-        if check and i > self.start_iter:
-            t, b = self.allreduce2(self.hessian(vars, grads, etas),
-                                   self.hessian(vars, etas, etas))
-            self._log_fused_check(i, "beta", beta, t / b)
 
         # etas <- beta*etas - grads, and the alpha numerator with it.  Must run
         # AFTER the sweep: it overwrites the direction the sweep just read.
         top = 0.0
         for v in self._var_names:
             self.linear_batch(etas[v], grads[v], beta, -1)
+            # rho 0 freezes v: its grad and eta are 0, so skip the 0/0
+            if self.rho_sq[v] == 0.0:
+                continue
             if v == 'pos' or self.rank == 0:      # prb/proj are replicated
                 top -= self.redot_batch(grads[v], etas[v]) / self.rho_sq[v]
         top, = self.allreduce_scalars(top)
 
         bottom = beta * beta * Qee - 2.0 * beta * Bge + Qgg
         scale = abs(beta * beta * Qee) + abs(2.0 * beta * Bge) + abs(Qgg)
-        if check:
-            ref = self.allreduce_scalars(self.hessian(vars, etas, etas))[0]
-            self._log_fused_check(i, "bottom", bottom, ref)
         if not bottom > 1e-6 * scale:
             # Concave or flat along eta: top/bottom would be a negative alpha
             # and the update would walk uphill.  top = <-grad, eta> > 0 for any
@@ -503,11 +414,6 @@ class RecNFP:
                 f" -- stepping along |bottom| instead of taking alpha<0")
             bottom = abs(bottom) if bottom != 0.0 else 1e-6 * scale
         return top / bottom
-
-    def _log_fused_check(self, i, name, got, ref):
-        rel = abs(got - ref) / abs(ref) if ref != 0 else abs(got)
-        logger.info(f"iter={i}: fused-check {name:>6}  fused={got:+.9e}  "
-                    f"measured={ref:+.9e}  rel={rel:.3e}")
 
     def gradients(self, vars, grads):
         self.gradients_cascade(vars, grads)

@@ -201,7 +201,7 @@ class PrbfitTerm:
     squared here, at use, because every producer makes an amplitude.
     Allocated unconditionally so external code can seed it either way."""
 
-    _AMP_FLOOR = np.float32(1e-3)   # same floor as Rec._AMP_FLOOR
+    _AMP_FLOOR = np.float32(1e-3)   # same floor as Rec's amplitude derivatives
 
     def __init__(self, lam, prb_size, ndist, nz, n, cl_prop, psf_w=None,
                  model='intensity'):

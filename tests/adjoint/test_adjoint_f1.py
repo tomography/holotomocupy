@@ -46,6 +46,7 @@ import numpy as np
 import cupy as cp
 
 from holotomocupy.rec_mpi import Rec
+from holotomocupy.psf import psf_blur
 from holotomocupy.psf import psf_taps
 from holotomocupy.utils import redot, reprod
 
@@ -82,7 +83,7 @@ u = cp.asarray(rng.standard_normal((CHUNK, NZ, N)).astype('float32'))  # real!
 d = cp.asarray((np.abs(cp.asnumpy(x)) ** 2
                 * (1 + 0.05 * rng.standard_normal((CHUNK, NZ, N)))).astype('float32'))
 
-# a real mask: a box per chunk element, as _build_data_mask produces
+# a real mask: a box per chunk element, as setup_mask produces
 my = cp.zeros((CHUNK, NZ, 1), dtype='float32')
 mx = cp.zeros((CHUNK, 1, N), dtype='float32')
 for j, (a0, a1, b0, b1) in enumerate([(0, NZ, 0, N), (5, 40, 3, 33)]):
@@ -118,7 +119,7 @@ for SIGMA in (None, 1.7):
     tag = "no blur  " if SIGMA is None else "sigma=1.7"
     print(f"\n--- K: {tag} " + "-" * 46)
     r = harness(SIGMA, 'intensity', masked=False)
-    K = r._blur
+    K = lambda x: psf_blur(x, r.psf_w)
 
     # ---- 0. K itself must be self-adjoint, or nothing below means anything
     a = cp.asarray(rng.standard_normal((CHUNK, NZ, N)).astype('float32'))
@@ -186,16 +187,16 @@ for MODEL in ('intensity', 'amplitude'):
     # the adjoint of anything; with K = 1 the two coincide, so this needs a blur.
     r = harness(1.7, MODEL, masked=True)
     W = my * mx
-    J = r._blur(reprod(X, X))
+    J = psf_blur(reprod(X, X), r.psf_w)
     if MODEL == 'amplitude':
-        a = cp.maximum(cp.sqrt(J), r._AMP_FLOOR)
+        a = cp.maximum(cp.sqrt(J), np.float32(1e-3))
         half_gp = 0.5 * (1.0 - cp.sqrt(D) / a)
     else:
         half_gp = J - D
-    g_out = (np.float32(4 / DATA_SIZE) * (W * r._blur(half_gp))) * X   # W outside K
+    g_out = (np.float32(4 / DATA_SIZE) * (W * psf_blur(half_gp, r.psf_w))) * X   # W outside K
     got = float(redot(g_out, y))
     exp = float(r.dF0(X, y, D))
-    sc = 4 / DATA_SIZE * float(cp.sum(cp.abs((W * r._blur(half_gp)).astype('float64'))
+    sc = 4 / DATA_SIZE * float(cp.sum(cp.abs((W * psf_blur(half_gp, r.psf_w)).astype('float64'))
                                       * cp.abs(y.astype('complex128'))))
     # the residual of the identity in the same configuration, as the yardstick
     res = abs(float(redot(r.gF0(X, D), y)) - exp)

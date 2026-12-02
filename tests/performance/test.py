@@ -3,7 +3,7 @@
 Multi-distance holotomography performance benchmark on fully-synthetic data.
 
 Generates everything in-process (no Reader / h5 I/O): rotation angles,
-positions, and a random sqrt(intensity) data array. Like test_mosaic.py,
+positions, and a random positive intensity data array. Like test_mosaic.py,
 nothing is forward-modelled -- there is no object to synthesize and no
 Rec.gen_data pass. The reconstruction starts from scratch (zero object,
 flat probe) exactly as a from-scratch production run does, then runs BH for
@@ -241,7 +241,7 @@ if rank == 0:
 
 
 # ── Assemble Rec args ───────────────────────────────────────────────────────
-args = SimpleNamespace(
+args = SimpleNamespace(check_approx=False,
     # sizes
     nz=nz, n=n, nzobj=nzobj, nobj=nobj,
     ntheta=ntheta, ndist=ndist,

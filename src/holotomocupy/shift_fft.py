@@ -126,8 +126,6 @@ class ShiftFFT():
         self._unit_mag = {}          # ntheta -> owned ones((ntheta, 2))
 
         self.coeff_cache  = {}
-        self.coeff_hits   = 0
-        self.coeff_misses = 0
 
     @staticmethod
     def _next_pow2(n):
@@ -360,22 +358,12 @@ class ShiftFFT():
         key = id(psi)
         cached = self.coeff_cache.get(key)
         if cached is None:
-            self.coeff_misses += 1
             cached = self.coeff(psi)
             self.coeff_cache[key] = cached
-        else:
-            self.coeff_hits += 1
         return cached
 
     def coeff_cache_reset(self):
         self.coeff_cache = {}
-
-    def coeff_cache_stats(self, reset=False):
-        stats = (self.coeff_hits, self.coeff_misses)
-        if reset:
-            self.coeff_hits = 0
-            self.coeff_misses = 0
-        return stats
 
     # ------------------------------------------------------------------
     # Forward / adjoint shift  S / S*

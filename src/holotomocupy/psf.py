@@ -59,6 +59,8 @@ def psf_blur(x, w):
     detector-shaped temporaries per call.  That is what _estimate_gpu_mem
     charges the cascade for.
     """
+    if w is None:
+        return x
     return convolve1d(convolve1d(x, w, axis=-2, mode='wrap'),
                       w, axis=-1, mode='wrap')
 

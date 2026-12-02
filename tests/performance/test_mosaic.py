@@ -308,7 +308,7 @@ if rank == 0:
 
 
 # ── Assemble Rec args ───────────────────────────────────────────────────────
-args = SimpleNamespace(
+args = SimpleNamespace(check_approx=False,
     # sizes
     nz=nz, n=n, nzobj=nzobj, nobj=nobj,
     ntheta=ntheta, ndist=ndist,

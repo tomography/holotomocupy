@@ -345,7 +345,7 @@ class Chunking:
             raise RuntimeError(
                 f"chunking pool too small: {offset} bytes needed for "
                 f"double-buffered chunk={chunk} views, pool is {self.nbytes}. "
-                f"Rec._pool_bytes_for is missing this call site, or nchunk was "
+                f"Rec._chunking_pool_bytes is missing this call site, or nchunk was "
                 f"raised after the pool was allocated.")
         return gpu, offset
 

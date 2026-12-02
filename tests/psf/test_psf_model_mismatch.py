@@ -87,7 +87,7 @@ def metrics(u, truth):
 
 def run(a, sig_gen, sig_rec, truth, prb, pos, pos_err, theta, nobj, comm,
         paganin_volume):
-    cl = Rec(SimpleNamespace(
+    cl = Rec(SimpleNamespace(check_approx=False,
         energy=ENERGY, detector_pixelsize=PIXEL, focustodetectordistance=FOCUS_DET,
         z1=Z1[:a.ndist], theta=theta, ndist=a.ndist, ntheta=a.ntheta,
         nz=a.n, n=a.n, nzobj=nobj, nobj=nobj,

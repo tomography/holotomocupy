@@ -244,7 +244,7 @@ def run(model, data, niter, prb=None, obj0=None):
     orig = cl.log_iter
 
     def hooked(vars, i, writer):
-        # inside BH obj carries a 1/norm_const (precalc divides, postcalc
+        # inside BH obj carries a 1/norm_const (precalc divides, BH
         # multiplies back), so scale to physical units before scoring
         curve.append(obj_err(np.array(vars['obj']) * nc))
         orig(vars, i, writer)
@@ -317,8 +317,7 @@ print("\n1. noiseless: same minimiser, and how fast each one reaches it")
 # be much weaker evidence for the same statement.
 def set_proj(cl):
     """proj = R(obj / norm_const), the normalisation gen_data uses."""
-    cl._ensure_tp(cl.vars)
-    cl.eff_demag[:] = cl._eff_demag_from_tp(cl.vars['tp'])
+    cl.setup_shrink(cl.vars)
     cl.vars['obj'] /= cl.norm_const
     cl.fwd_tomo(cl.vars['obj'], out=cl.proj_tmp)
     cl.redist(cl.proj_tmp, cl.vars['proj'])

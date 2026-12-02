@@ -293,7 +293,7 @@ if '--plan' in sys.argv:
 # ---------------------------------------------------------------------------
 # Rec
 # ---------------------------------------------------------------------------
-rargs = SimpleNamespace(
+rargs = SimpleNamespace(check_approx=False,
     energy                  = args.energy,
     detector_pixelsize      = args.detector_pixelsize * 2**args.bin,
     focustodetectordistance = args.focustodetectordistance,

@@ -210,7 +210,8 @@ def rc(shape):
 L = np.array([0.4, 0.283, 0.2, 0.141, 0.1, 0.071, 0.05], dtype='float32')
 for j in range(ndist):
     cl._dist_idx = j
-    cl._set_mask_chunk(cp.asarray(cl.mask_1d[j][:ntheta]))  # BH hands it a GPU chunk
+    mk = cp.asarray(cl.mask_1d[j][:ntheta])  # BH hands the F0 family a GPU chunk
+    cl._mask_y, cl._mask_x = mk[:, :cl.nz, None], mk[:, None, cl.nz:]
     x0 = cp.asarray(rc((ntheta, nz, n))) + 0.5
     rf = cp.asarray(np.abs(r2.standard_normal((ntheta, nz, n))).astype('float32'))
     dx0 = x0 * rf * np.float32(0.3)
@@ -345,8 +346,7 @@ print("4. the generator and the model agree exactly, and only, at the matching s
 # cell reads ~6e-5, eleven orders up.
 def set_proj(cl):
     """proj = R(obj / norm_const), the normalisation gen_data uses."""
-    cl._ensure_tp(cl.vars)
-    cl.eff_demag[:] = cl._eff_demag_from_tp(cl.vars['tp'])
+    cl.setup_shrink(cl.vars)
     cl.vars['obj'] /= cl.norm_const
     cl.fwd_tomo(cl.vars['obj'], out=cl.proj_tmp)
     cl.redist(cl.proj_tmp, cl.vars['proj'])

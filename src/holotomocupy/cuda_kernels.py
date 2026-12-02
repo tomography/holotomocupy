@@ -1,14 +1,19 @@
 import cupy as cp
 
-# The detector frequency, shared by all three Radon kernels: `gather`,
-# `sample_tiles` and `scatter_binned` must agree to the last bit or R stops
-# being the adjoint of RT.  Keep the literal divide -- a reciprocal multiply
-# is not bit-identical in float32 unless n is a power of two, which the
-# bit-exactness test at n = 64 happens not to catch.
+# Shared by all three Radon kernels, which must agree to the last bit or R
+# stops being the adjoint of RT.  method 0 = init (nd = n, nfreq = n),
+# 1 = dr1 (nd = 1.5n, nfreq = nd + 2E).
 fun_radon_fr = r"""
-__device__ __forceinline__ float radon_fr(int k, int n)
+// Detector frequency of bin k, in cycles per object pixel.
+__device__ __forceinline__ float radon_fr(int k, int n, int nfreq, int method)
 {
-    return (k - n * 0.5f) / (float)n;
+    if (method == 0) return (k - n * 0.5f) / (float)n;        // integer grid
+    return (1.5f / (float)nfreq) * (k - 0.5f * (nfreq - 1));  // half-integer grid
+}
+// Half a detector pixel, in object pixels: n/nd/2.
+__device__ __forceinline__ float radon_halfdet(int method)
+{
+    return method == 0 ? 0.5f : 1.0f / 3.0f;
 }
 """
 
@@ -16,18 +21,18 @@ gather_kernel = cp.RawKernel(
     r"""
 // Forward only: R gathers polar samples out of the padded Cartesian spectrum.
 // The adjoint is `scatter_binned` below, which must stay consistent with every
-// geometry decision made here -- the d_ax phase and the stencil.
+// geometry decision made here -- the guard, the d_ax phase and the stencil.
 """
     + fun_radon_fr
     + r"""
 extern "C" __global__ void gather(float2* g, float2* f, float* theta, int m, float* mu,
-                                  int n, int ntheta, int nz)
+                                  int n, int ntheta, int nz, int nfreq, int method)
 {
     int tx = blockDim.x * blockIdx.x + threadIdx.x;
     int ty = blockDim.y * blockIdx.y + threadIdx.y;
     int tz = blockDim.z * blockIdx.z + threadIdx.z;
 
-    if (tx >= n || ty >= ntheta || tz >= nz) return;
+    if (tx >= nfreq || ty >= ntheta || tz >= nz) return;
 
     const float PI     = 3.141592653589793238f;
     const int   twon   = 2 * n;
@@ -37,24 +42,28 @@ extern "C" __global__ void gather(float2* g, float2* f, float* theta, int m, flo
     const float coeff1 = -PI * PI / mu0;
     const float inv_twon = 1.0f / ftwon;
 
-    const int g_ind = tx + tz * n + ty * n * nz;  // swapped axes
+    const int g_ind = tx + tz * nfreq + ty * nfreq * nz;  // swapped axes
 
-    // Detector frequency in cycles per object pixel, step 1/n.
-    const float fr = radon_fr(tx, n);
+    const float fr = radon_fr(tx, n, nfreq, method);
 
-    // No out-of-square guard: the largest |fr| is 1/2 and the test is strict
-    // on the upper side, so no node ever leaves the padded FFT's square.  The
-    // % twon in the loops below is a different thing and stays -- that is the
-    // stencil straddling the edge of a genuinely periodic spectrum.
-    const float x0 =  fr * __cosf(theta[ty]);
-    const float y0 = -fr * __sinf(theta[ty]);
+    float x0 =  fr * __cosf(theta[ty]);
+    float y0 = -fr * __sinf(theta[ty]);
 
-    // Put the rotation axis at (n-1)/2, not n/2, so it stays at the detector
-    // middle under binning instead of drifting by 0.5*(scale-1).  Undoing the
-    // difference is one phase, exp(-2i*pi*fr*d_ax), half an object pixel for
-    // each of the object axis and the detector origin.  `scatter_binned`
-    // applies the conjugate, keeping R and RT adjoint.
-    const float d_ax = 0.5f * (__cosf(theta[ty]) - __sinf(theta[ty])) - 0.5f;
+    // init: zero nodes outside the spectrum square; dr1: fold them back in.
+    if (method == 0) {
+        if (x0 < -0.5f || x0 > 0.5f || y0 < -0.5f || y0 > 0.5f)
+        {
+            g[g_ind] = make_float2(0.0f, 0.0f);
+            return;
+        }
+    } else {
+        x0 -= rintf(x0);
+        y0 -= rintf(y0);
+    }
+
+    // Rotation axis at (n-1)/2 and detector origin at (nd-1)/2, as one phase.
+    const float d_ax = 0.5f * (__cosf(theta[ty]) - __sinf(theta[ty]))
+                     - radon_halfdet(method);
     float sn_ax, cs_ax;
     __sincosf(-6.283185307179586f * fr * d_ax, &sn_ax, &cs_ax);
 
@@ -105,26 +114,34 @@ extern "C" __global__ void gather(float2* g, float2* f, float* theta, int m, flo
 # to global memory costs (2m+1)^2 atomicAdds -- 4.6 billion at n = 2048 -- so
 # `sample_tiles` lists which samples reach which b x b tile and
 # `scatter_binned` accumulates a tile per block in shared memory: 2.5-3.1x
-# faster.  Both must match `gather`'s d_ax phase, which is copied verbatim.
+# faster.  Both must match `gather`'s chop/fold and d_ax phase exactly.
 
 sample_tiles_kernel = cp.RawKernel(
     fun_radon_fr
     + r"""
 extern "C" __global__ void sample_tiles(int* out, const float* theta, int m,
-                                        int n, int a0, int na, int b, int ntx)
+                                        int n, int a0, int na, int b, int ntx,
+                                        int nfreq, int method)
 {
     int tx = blockDim.x * blockIdx.x + threadIdx.x;   // frequency bin
     int ty = blockDim.y * blockIdx.y + threadIdx.y;   // angle, relative to a0
-    if (tx >= n || ty >= na) return;
+    if (tx >= nfreq || ty >= na) return;
 
     const int   twon  = 2 * n;
     const float ftwon = (float)twon;
 
-    const float fr = radon_fr(tx, n);
-    const float x0 =  fr * __cosf(theta[a0 + ty]);
-    const float y0 = -fr * __sinf(theta[a0 + ty]);
+    const float fr = radon_fr(tx, n, nfreq, method);
+    float x0 =  fr * __cosf(theta[a0 + ty]);
+    float y0 = -fr * __sinf(theta[a0 + ty]);
 
-    const int o = 4 * (ty * n + tx);
+    const int o = 4 * (ty * nfreq + tx);
+
+    // As in gather: chopped samples belong to no tile, folded ones wrap.
+    if (method != 0) { x0 -= rintf(x0); y0 -= rintf(y0); }
+    if (method == 0 && (x0 < -0.5f || x0 > 0.5f || y0 < -0.5f || y0 > 0.5f)) {
+        out[o + 0] = -1; out[o + 1] = -1; out[o + 2] = -1; out[o + 3] = -1;
+        return;
+    }
 
     int px = n + (int)floorf(ftwon * x0) - m;  if (px < 0) px += twon;
     int py = n + (int)floorf(ftwon * y0) - m;  if (py < 0) py += twon;
@@ -161,7 +178,7 @@ extern "C" __global__ void scatter_binned(
     const int* __restrict__ sub_end,
     const unsigned char* __restrict__ sub_atomic,
     int m, const float* __restrict__ mu,
-    int n, int ntheta, int nz, int b, int ntx)
+    int n, int ntheta, int nz, int b, int ntx, int nfreq, int method)
 {
     // Real and imaginary as two planes with row stride b+1, not interleaved
     // float2: interleaved, a warp's .x writes hit only 16 of the 32 banks and
@@ -210,25 +227,27 @@ extern "C" __global__ void scatter_binned(
       __syncthreads();
       if (threadIdx.x < cnt) {
           int s0 = bin_samples[base + threadIdx.x];
-          int a0i = s0 / n;
+          int a0i = s0 / nfreq;
           ss[threadIdx.x] = s0;
-          sg[threadIdx.x] = g[(s0 - a0i * n) + tz * n + a0i * n * nz];
+          sg[threadIdx.x] = g[(s0 - a0i * nfreq) + tz * nfreq + a0i * nfreq * nz];
       }
       __syncthreads();
       if (jperm < cnt)
       {
         const int s = ss[jperm];
-        const int a = s / n;               // angle
-        const int c = s - a * n;           // frequency bin
+        const int a = s / nfreq;           // angle
+        const int c = s - a * nfreq;       // frequency bin
 
-        const float fr  = radon_fr(c, n);
+        const float fr  = radon_fr(c, n, nfreq, method);
         const float cs_t = __cosf(theta[a]), sn_t = __sinf(theta[a]);
-        const float x0 =  fr * cs_t;       // must match the gather exactly,
-        const float y0 = -fr * sn_t;       // or RT stops being R's adjoint
+        float x0 =  fr * cs_t;
+        float y0 = -fr * sn_t;
+        // Must match the gather exactly, or RT stops being R's adjoint.
+        if (method != 0) { x0 -= rintf(x0); y0 -= rintf(y0); }   // chopped: not listed
 
         // The gather kernel's rotation-axis phase, conjugated: this is the
         // adjoint of the phase R applies after gathering.
-        const float d_ax = 0.5f * (cs_t - sn_t) - 0.5f;
+        const float d_ax = 0.5f * (cs_t - sn_t) - radon_halfdet(method);
         float sn_ax, cs_ax;
         __sincosf(-6.283185307179586f * fr * d_ax, &sn_ax, &cs_ax);
         const float2 gin = sg[jperm];

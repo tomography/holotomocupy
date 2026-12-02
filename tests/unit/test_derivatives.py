@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import check, close, order, run                      # noqa: E402
 
 from holotomocupy.rec_mpi import Rec                               # noqa: E402
+from holotomocupy.psf import psf_blur
 from holotomocupy.psf import psf_taps                              # noqa: E402
 from holotomocupy.utils import redot                               # noqa: E402
 
@@ -107,7 +108,7 @@ def test_hessian_symmetry_and_sign():
         close(f'd2F0 symmetric   [{model}, psf={sigma}]', a, b, 1e-4)
         # at the model's own data the misfit is a minimum, so the curvature
         # along any direction must be non-negative there
-        d_self = r._blur(cp.abs(X)**2) if model == 'intensity' else cp.abs(X)**2
+        d_self = psf_blur(cp.abs(X)**2, r.psf_w) if model == 'intensity' else cp.abs(X)**2
         q = float(r.d2F_dF0(X, Z, Z, None, d_self).get())
         check(f'd2F0[z,z] >= 0 at the solution   [{model}, psf={sigma}]',
               q >= 0, f'{q:.6g}')

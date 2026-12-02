@@ -53,8 +53,6 @@ class Shift():
             self._coeff_plan((nchunk, nzpsi, npsi))   # warm up the common shape
 
         self._coeff_cache  = {}
-        self._coeff_hits   = 0
-        self._coeff_misses = 0
         self._unit_mag     = {}      # ntheta -> owned ones((ntheta, 2))
 
         self._sk       = s_kernel
@@ -115,29 +113,16 @@ class Shift():
         """coeff(psi) memoized by id(psi). MUST be paired with explicit
         coeff_cache_reset() at safe lifetime boundaries (e.g., per chunk):
         id() values can be reused across distinct Python objects once an
-        earlier one is garbage-collected. Hit/miss counters are exposed for
-        verification; reset along with the cache."""
+        earlier one is garbage-collected."""
         key = id(psi)
         cached = self._coeff_cache.get(key)
         if cached is None:
-            self._coeff_misses += 1
             cached = self.coeff(psi)
             self._coeff_cache[key] = cached
-        else:
-            self._coeff_hits += 1
         return cached
 
     def coeff_cache_reset(self):
         self._coeff_cache = {}
-
-    def coeff_cache_stats(self, reset=False):
-        """Return (hits, misses) accumulated since the last stats reset.
-        Set reset=True to zero the counters."""
-        stats = (self._coeff_hits, self._coeff_misses)
-        if reset:
-            self._coeff_hits = 0
-            self._coeff_misses = 0
-        return stats
 
     def unit_mag(self, ntheta):
         """Cached ones((ntheta, 2)) for callers that never magnify.

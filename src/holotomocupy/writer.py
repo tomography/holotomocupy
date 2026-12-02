@@ -64,7 +64,7 @@ class Writer:
         return np.asarray(x)
 
     def write_checkpoint(self, vars, i, norm_const, pos_init=None,
-                         shrink=None, shrink_init=None, shrink_gt=None):
+                         shrink=None, shrink_init=None):
         """Save obj, prb, pos, tp for iteration i to an HDF5 checkpoint file.
 
         Parameters
@@ -85,9 +85,6 @@ class Writer:
             This rank's shrink slices, (local_ntheta, ndist, 2). When both are
             given, a PNG overlaying init vs current shrink per (dist, axis) is
             saved under {path_out}/shrink/.
-        shrink_gt : array, optional
-            Full (ntheta, ndist, 2) ground truth, identical on every rank
-            (synthetic data only); drawn as a third curve on that PNG.
         """
         path = os.path.join(self.h5_dir, f"checkpoint_{i:04}.h5")
 
@@ -169,7 +166,7 @@ class Writer:
                 self._cpu(vars['pos'] - pos_init), i)
 
         if shrink is not None and shrink_init is not None:
-            self._save_shrink_plot(shrink, shrink_init, i, shrink_gt=shrink_gt)
+            self._save_shrink_plot(shrink, shrink_init, i)
 
     def _save_pos_errors_plot(self, delta_local, i):
         """Gather per-(theta, dist) position drift across ranks; rank 0 logs stats and saves PNG."""
@@ -213,25 +210,21 @@ class Writer:
         plt.close(fig)
         logger.info(f"pos error plot → {png_path}")
 
-    def _save_shrink_plot(self, shrink_local, shrink_init_local, i, shrink_gt=None):
+    def _save_shrink_plot(self, shrink_local, shrink_init_local, i):
         """Gather per-(theta, dist) shrink across ranks and save a 2×ndist plot
-        overlaying init (dashed), current (solid), and — when provided — ground
-        truth (dotted). Row 0 = y axis, row 1 = x."""
+        of init (dashed) and current (solid). Row 0 = y axis, row 1 = x."""
         if isinstance(shrink_local, cp.ndarray):
             shrink_local = shrink_local.get()
         if isinstance(shrink_init_local, cp.ndarray):
             shrink_init_local = shrink_init_local.get()
         all_curr = self.comm.gather(np.asarray(shrink_local),      root=0)
         all_init = self.comm.gather(np.asarray(shrink_init_local), root=0)
-        # shrink_gt is a full-ntheta array, identical on every rank, so no gather.
         if self.rank != 0:
             return
 
         # locals are [local_ntheta, ndist, 2]; concatenate along theta.
         curr = np.concatenate(all_curr, axis=0)           # [ntheta, ndist, 2]
         init = np.concatenate(all_init, axis=0)
-        gt   = None if shrink_gt is None else (
-            shrink_gt.get() if isinstance(shrink_gt, cp.ndarray) else np.asarray(shrink_gt))
 
         import matplotlib.pyplot as plt
         fig, axes = plt.subplots(2, self.ndist,
@@ -242,9 +235,6 @@ class Writer:
                 ax = axes[d, j]
                 ax.plot(theta_idx, init[:, j, d], label='init', linestyle='--', color='C1')
                 ax.plot(theta_idx, curr[:, j, d], label='current',              color='C0')
-                if gt is not None:
-                    ax.plot(theta_idx, gt[:, j, d], label='ground truth',
-                            linestyle=':', color='C2', linewidth=2)
                 ax.set_title(f"dist {j}, {label}")
                 ax.set_xlabel("theta index")
                 ax.set_ylabel("shrink")

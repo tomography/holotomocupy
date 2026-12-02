@@ -6,15 +6,17 @@ import warnings
 import pandas as pd
 import nvtx
 import cupy.fft
-from mpi4py import MPI
 
 from .tomo import Tomo
+from . import data_mask
+from . import rho_search
+from . import shrink
 from .propagation import Propagation
 from .shift import Shift
 from .shift_fft import ShiftFFT
-from .chunking import Chunking, _axpby
+from .chunking import Chunking
 from .extra_terms import LaplacianTerm, PrbfitTerm
-from .utils import make_pinned, mshow_approx, redot, reprod, timer
+from .utils import make_pinned, mshow_approx, redot, reprod, timer, log_params
 from .psf import psf_taps as _psf_taps, psf_blur as _psf_blur
 from .mpi_functions import MPIClass
 from .logger_config import logger
@@ -25,33 +27,6 @@ warnings.filterwarnings("ignore", message=".*peer.*")
 cupy.fft.config.get_plan_cache().set_size(0) # dont waste GPU memory
 
 class Rec:
-    # B(y,z) = <y, H·z> is symmetric, so beta and alpha's denominator both
-    # follow from {B(g,g), B(g,e), B(e,e)} of ONE sweep instead of three --
-    # a third of the PCIe traffic.  Subclasses that override hessian_cascade
-    # or compute_alpha must set False to get the classic path back.
-    fused_hessian = True
-
-    # Distance loop INSIDE the theta-chunk kernel, so one upload of a proj
-    # chunk serves ndistchunk distances instead of re-streaming the pinned
-    # slab per distance.  ndistchunk=1 restores the old outer loop; subclasses
-    # whose cascade kernels are genuinely per-distance set False.
-    hoist_dist_loop = True
-
-    # How often to log internal instrumentation (cache hit/miss counters).
-    # -1 = never. Overridden by args.debug_step when the config supplies one;
-    # declared here so callers that build args by hand need not set it.
-    debug_step = -1
-
-    # Quadratic-model diagnostic, off unless a config asks for it. Class-level
-    # for the same reason as debug_step: a hand-built args (tests, notebooks)
-    # must not be required to carry it.
-    check_approx = False
-
-    # Laplacian regularization weight. 0 = off. Same rationale as debug_step:
-    # _pool_bytes_for reads it before __init__ has finished copying args, so a
-    # hand-built args (tests, notebooks) must not be required to carry it.
-    lam_laplacian = 0.0
-
     def __init__(self, args):
 
         # copy args to elements of the class
@@ -69,18 +44,37 @@ class Rec:
         self.dF = [self.dF0, self.dF1, self.dF2, self.dF3, self.dF4]
         self.d2F_dF = [self.d2F_dF0, self.d2F_dF1, self.d2F_dF2, self.d2F_dF3, self.d2F_dF4]
 
-        # The projection plane shares the object grid's width and pitch, so
-        # `nobj` is both the object and the psi width everywhere below.
-        # EVEN is required by Tomo, whose +-1 fftshift arrays and n/2
-        # frequency origin both assume it.
+        # `nobj` is always the OBJECT width; `ndobj` is the projection/psi
+        # width, what R writes onto and what the cascade below fwd_tomo sees.
+        # At tomo_upsample = 1 they are equal and nothing changes; above it
+        # the object sits on a coarser x/y grid while the projection plane's
+        # FOV, sampling and centre convention are untouched, so pos,
+        # rotation_center_shift, eff_demag, the probe and Propagation all keep
+        # their meaning.  EVEN is required by Tomo, whose +-1 fftshift arrays
+        # and nfreq/2 frequency origin both assume it.
         if self.nobj % 2:
             raise ValueError(f"nobj must be even, got {self.nobj}")
+        # dr1 implies detector pitch 1.5; init is pitch 1.
+        self.tomo_method = getattr(args, 'tomo_method', 'init')
+        self.tomo_upsample = 1.5 if self.tomo_method == 'dr1' else 1.0
+        if self.tomo_upsample == 1.5:
+            if self.nobj % 4:
+                raise ValueError(f"nobj must be a multiple of 4 with tomo_method=dr1 "
+                                 f"(ndobj = 1.5*nobj must be even), got {self.nobj}")
+            self.ndobj = self.nobj * 3 // 2
+        else:
+            self.ndobj = self.nobj
 
-        self.ndistchunk = self._resolve_ndistchunk()
+        # Distances handled per theta chunk (one proj upload serves them all);
+        # config ndistchunk, 0 = all.
+        nd = int(getattr(self, 'ndistchunk', 0) or 0)
+        self.ndistchunk = min(nd, self.ndist) if nd > 0 else self.ndist
+        self.dist_groups = [(k0, min(k0 + self.ndistchunk, self.ndist))
+                            for k0 in range(0, self.ndist, self.ndistchunk)]
         nbytes = self._chunking_pool_bytes()
 
         ### multinode processing
-        self.cl_mpi = MPIClass(args.comm, self.nzobj, self.ntheta, self.nobj, 'complex64')
+        self.cl_mpi = MPIClass(args.comm, self.nzobj, self.ntheta, self.ndobj, 'complex64')
         self.local_nzobj = self.cl_mpi.local_nzobj
         self.local_ntheta = self.cl_mpi.local_ntheta
         self.rank      = self.cl_mpi.rank
@@ -88,24 +82,22 @@ class Rec:
         self.end_obj   = self.cl_mpi.end_obj
         self.st_theta  = self.cl_mpi.st_theta
         self.end_theta = self.cl_mpi.end_theta
+        # Chunking treats any array with shape[0] == local_ntheta as theta-chunked,
+        # so the [nd, nz, n] probe bundle of a distance group must not match it.
+        if any(k1 - k0 == self.local_ntheta for k0, k1 in self.dist_groups):
+            raise ValueError(f"ndistchunk={self.ndistchunk} gives a distance group of "
+                             f"size local_ntheta={self.local_ntheta}; pick another ndistchunk")
         if self.rank == 0:
-            # Report the ACTUAL cost of the hoist, not the sizing budget: the
-            # chunking pool often does not grow at all (it is capped by the
-            # obj-shape linear_batch candidate, not by the cascade one), so the
-            # only real increase is the per-group prb bundles.
-            nd = self.ndistchunk
-            pool_1  = self._pool_bytes_for(1)
-            pool_nd = self._pool_bytes_for(nd)
-            prb_1   = 3 * self.nz * self.n * 8
-            prb_nd  = 3 * nd * self.nz * self.n * 8
-            logger.info(
-                f"ndistchunk={nd}/{self.ndist}: "
-                f"{len(self._dist_groups())} proj upload(s) per cascade sweep "
-                f"(was {self.ndist}); GPU "
-                f"{(pool_nd - pool_1 + prb_nd - prb_1)/2**20:+.0f} MiB "
-                f"(pool {pool_1/2**30:.2f}->{pool_nd/2**30:.2f} GiB, "
-                f"prb staging {prb_1/2**20:.0f}->{prb_nd/2**20:.0f} MiB); "
-                f"host RAM unchanged")
+            logger.warning(
+                f"tomo geometry: obj [{self.nzobj}, {self.nobj}, {self.nobj}] "
+                f"-> proj [{self.ntheta}, {self.nzobj}, {self.ndobj}]  "
+                f"(tomo_upsample={self.tomo_upsample}, voxel z:x = 1:{self.tomo_upsample})")
+            if self.tomo_upsample != 1.0 and self.lam_laplacian > 0:
+                logger.warning(
+                    f"tomo_upsample={self.tomo_upsample} with lam_laplacian="
+                    f"{self.lam_laplacian:g}: LaplacianTerm's 3-D stencil "
+                    f"assumes isotropic voxels, so it penalises z gradients "
+                    f"{self.tomo_upsample**2}x too strongly relative to x/y.")
 
         # X-ray propagation and magnification parameters for classes
         wavelength = 1.24e-09 / self.energy
@@ -114,9 +106,14 @@ class Rec:
         norm_magnifications = magnifications / magnifications[0]
         distance = (self.z1 * z2) / self.focustodetectordistance * norm_magnifications**2
         voxelsize = self.detector_pixelsize / magnifications[0]
+        derived = dict(
+            wavelength=wavelength, z2=z2, magnifications=magnifications,
+            norm_magnifications=norm_magnifications, distance=distance,
+            voxelsize=voxelsize,
+            fresnel_number=voxelsize**2 / (wavelength * distance))
 
         # Variable scalings. args.rho are the initial values, used as-is unless
-        # args.estimate_rho asks for a coordinate search first (estimate_rho_coord).
+        # args.estimate_rho asks for a coordinate search first (rho_search).
         # rho[3] == 0 freezes tp, i.e. keeps shrinkage at its initial fit.
         self.rho    = list(args.rho)
         self.rho_sq = {'obj': self.rho[0]**2, 'prb': self.rho[1]**2,
@@ -125,7 +122,7 @@ class Rec:
             self.estimate_rho = False
         if not hasattr(self, 'rho_estimate_niter'):
             self.rho_estimate_niter = 16
-        # Iteration at which positions start moving; see _iterate.
+        # Iteration at which positions start moving; see iterate.
         if not hasattr(self, 'pos_start_iter'):
             self.pos_start_iter = 0
 
@@ -145,14 +142,19 @@ class Rec:
 
         # create classes (one GPU per MPI rank via CUDA_VISIBLE_DEVICES)
         self.cl_chunking = Chunking(nbytes, self.nchunk)
-        self.cl_tomo  = Tomo(self.nobj, self.nchunk, self.theta, self.mask)
+        self.cl_tomo  = Tomo(self.nobj, self.nchunk, self.theta, self.mask,
+                             method=self.tomo_method)
+        logger.warning(
+            f"tomo operator: method={self.cl_tomo.method}, E={self.cl_tomo.E}, "
+            f"nfreq={self.cl_tomo.nfreq}, nd={self.cl_tomo.nd}, "
+            f"pitch={self.cl_tomo.nd / self.cl_tomo.n:g}")
         self.cl_prop  = Propagation(self.n, self.nz, self.nchunk, self.ndist, wavelength, voxelsize, distance)
         shift_type = getattr(args, 'shift_type', 'cubic')
         self.shift_type = shift_type
         if shift_type == 'fft':
-            self.cl_shift = ShiftFFT(self.n, self.nobj, self.nz, self.nzobj, self.nchunk)
+            self.cl_shift = ShiftFFT(self.n, self.ndobj, self.nz, self.nzobj, self.nchunk)
         elif shift_type == 'cubic':
-            self.cl_shift = Shift(self.n, self.nobj, self.nz, self.nzobj, self.nchunk)
+            self.cl_shift = Shift(self.n, self.ndobj, self.nz, self.nzobj, self.nchunk)
         else:
             raise ValueError(f"shift_type must be 'cubic' or 'fft', got {shift_type!r}")
         if self.lam_laplacian > 0:
@@ -208,111 +210,48 @@ class Rec:
         self.allreduce_scalars = self.cl_mpi.allreduce_scalars
         
         # save convergence results
-        self.table = pd.DataFrame(columns=["iter", "err", "time", "dobj2", "dobj_rel"])
+        self.table = pd.DataFrame(columns=["iter", "err", "time"])
 
         # apply_F_from memoization (per-chunk scope; reset in every cascade kernel)
         self._apply_F_cache  = {}
-        self._apply_F_hits   = 0
-        self._apply_F_misses = 0
         # read-only zero slabs for the d2F_dF3 fallback branches, keyed by shape
         self._zero_buf_cache = {}
 
-    def _dist_bytes(self):
-        """Per-distance chunking-pool cost inside a hoisted cascade kernel:
-        one data chunk, the three pos chunks, and one separable-mask chunk. The
-        t chunk that F4 turns into a per-(theta, axis) demagnification is
-        distance-independent, so it is counted once in _pool_bytes_for rather
-        than per distance."""
-        return (self.nchunk * self.nz * self.n * 4          # data   [nchunk,nz,n] f32
-                + 3 * self.nchunk * 2 * 4                   # x/y/z pos [nchunk,2] f32
-                + self.nchunk * (self.nz + self.n) * 4)     # mask [nchunk,nz+n] f32
-
-    def _resolve_ndistchunk(self):
-        """How many distances share one upload of a theta chunk of proj.
-
-        1     = the old outer-distance loop: a cascade sweep costs ndist*3 proj
-                slabs of PCIe traffic.
-        ndist = one upload per sweep, and one B-spline coeff prefilter per chunk
-                instead of ndist of them. This is the default.
-
-        Taking every distance is safe because the growth is entirely
-        detector-plane: the extra cost is ndist data chunks plus the prb
-        bundles, against the three object-plane proj chunks that dominate and
-        do not scale with it. For the mosaic geometries this is built for
-        (nzobj*nobj >> nz*n) the cascade stays well under the obj-shape
-        linear_batch call site that actually sizes the chunking pool.
-
-        `ndistchunk` (config key or --ndistchunk) overrides it; 0 or absent
-        means all of them. Lower it only if a tight GPU needs the detector-plane
-        residency back.
-        """
-        if not self.hoist_dist_loop:
-            return 1
-        want = int(getattr(self, 'ndistchunk', 0) or 0)
-        if want > 0:
-            return max(1, min(want, self.ndist))
-        return self.ndist
-
-    def _dist_groups(self):
-        """range(ndist) partitioned into consecutive groups of <= ndistchunk.
-        Each group is one @gpu_batch pass over theta."""
-        nd = self.ndistchunk
-        return [(k0, min(k0 + nd, self.ndist)) for k0 in range(0, self.ndist, nd)]
-
-    def _assert_dist_group(self, nd):
-        """Chunking classifies inputs as proper/non-proper by shape[axis]; the
-        per-group prb bundle is [nd, nz, n] and would be silently mistaken for
-        a proper (theta-chunked) input if nd happened to equal local_ntheta."""
-        assert nd != self.local_ntheta, (
-            f"ndistchunk group size {nd} aliases local_ntheta={self.local_ntheta}; "
-            f"pick a different ndistchunk")
+        if self.rank == 0:
+            derived.update(
+                mpi_ranks=self.cl_mpi.size, local_ntheta=self.local_ntheta,
+                local_nzobj=self.local_nzobj, ndistchunk=self.ndistchunk,
+                gpu_batch=self.gpu_batch,
+                shift_type=self.shift_type, model=self.model,
+                psf_sigma=self.psf_sigma, rho_sq=self.rho_sq,
+                estimate_rho=self.estimate_rho,
+                rho_estimate_niter=self.rho_estimate_niter,
+                norm_const=self.norm_const)
+            log_params("Rec parameters", vars(args), derived)
 
     def _chunking_pool_bytes(self):
-        """Chunking-pool bytes at the configured ndistchunk."""
-        return self._pool_bytes_for(self.ndistchunk)
-
-    def _pool_bytes_for(self, ndistchunk):
-        """Worst-case chunking-pool footprint across all gpu_batch callers.
-
-        Candidates (proper-input/output buffers per single call, double-buffered):
-          cascade kernels (distances hoisted inside the chunk, ndistchunk of
-          them per call):
-            _hess_dists:   3 proj + 1 t + ndistchunk * (1 data + 3 pos)
-            _grad_dists:   3 proj + 1 t + ndistchunk * (1 data + 3 pos)
-          linear_batch on vars['obj']:     3 obj-shape  (out + x + y)
-          gradient_laplacian (inp_pad=4):  3 obj-shape + 4 obj-slabs from padding
-          laplacian hessian3 (inp_pad=4):  2 obj-shape + 8 obj-slabs (two haloed
-                                           inputs, g_pad and e_pad)
-                                           (both only sized in when lam_laplacian > 0)
-          fwd_tomo / adj_tomo:             1 sinogram chunk + 1 obj-shape
-
-        The sinogram chunk is nchunk*ntheta*nobj, NOT nchunk*nobj^2: proj_tmp
-        is chunked on axis 1, so every chunk carries every angle.  It is the
-        one candidate linear in nobj, so it wins whenever ntheta > nobj, and
-        omitting it overran the pool as cudaErrorInvalidValue in Chunking.p2g.
-
-        linear_batch on vars['proj'], gen_data and min are all under the
-        cascade candidate.  Any new @gpu_batch caller bigger than these must
-        be added here.
-        """
-        obj_item   = np.dtype('complex64').itemsize
-        obj_slab   = self.nobj  * self.nobj  * obj_item     # one z-slab of obj
-        proj_bytes = self.nchunk * self.nzobj * self.nobj * obj_item
-        obj_bytes  = self.nchunk * obj_slab
-        dist_bytes = ndistchunk * self._dist_bytes() + self.nchunk * 4  # + t [nchunk,1] f32
-        tomo_bytes = self.nchunk * self.ntheta * self.nobj * obj_item + obj_bytes
-        candidates = [3 * proj_bytes + dist_bytes,   # cascade
-                      3 * obj_bytes,                 # lin_obj
-                      tomo_bytes]                    # fwd_tomo / adj_tomo
-        # F0's detector-shaped float32 temporaries; dF0 is the peak, measured
-        # at 7 by tests/psf/bench_f0_mem.py (8 with a PSF, so this is one
-        # light there).  Unfused it measures 10, but the 7 is deliberate --
-        # it is the fused number, and the fusion goes back before production.
-        candidates[0] += 7 * self.nchunk * self.nz * self.n * 4
+        """Size of the single GPU block Chunking carves its buffers from: the
+        largest @gpu_batch call site, double-buffered, plus 10%.  A new call
+        site bigger than these must be added here."""
+        c64, f32 = 8, 4
+        obj_slab = self.nobj * self.nobj * c64                    # one z-slab of obj
+        obj  = self.nchunk * obj_slab
+        proj = self.nchunk * self.nzobj * self.ndobj * c64
+        det  = self.nchunk * self.nz * self.n * f32               # one detector chunk
+        # per distance: data + 3 pos [nchunk, 2] + mask [nchunk, nz+n]
+        dist = det + 3 * self.nchunk * 2 * f32 + self.nchunk * (self.nz + self.n) * f32
+        sizes = [
+            # cascade (hessian/gradient kernels): 3 proj, t, the distance group,
+            # and F0's 7 detector temporaries (dF0 peak, tests/psf/bench_f0_mem.py)
+            3 * proj + self.nchunk * f32 + self.ndistchunk * dist + 7 * det,
+            3 * obj,                                              # linear_batch on obj
+            # fwd/adj_tomo: proj_tmp is chunked on z, so a chunk holds every angle
+            self.nchunk * self.ntheta * self.ndobj * c64 + obj,
+        ]
         if self.lam_laplacian > 0:
-            candidates.append(3 * obj_bytes + 4 * obj_slab)        # gradient_laplacian
-            candidates.append(2 * obj_bytes + 8 * obj_slab)        # laplacian hessian3
-        return int(2.1 * max(candidates))   # ×2 double-buffering + 10% slack
+            sizes += [3 * obj + 4 * obj_slab,                     # gradient_laplacian
+                      2 * obj + 8 * obj_slab]                     # laplacian hessian3
+        return int(2.1 * max(sizes))
 
     def alloc_arrays(self):
         """Allocate all pinned CPU and CuPy GPU buffers used during reconstruction.
@@ -352,7 +291,7 @@ class Rec:
             'obj':  obj_buf,
             'pos':  make_pinned([self.ndist, self.local_ntheta, 2],         dtype='float32'),
             'prb':  make_pinned(prb_shape,                                 dtype='complex64'),
-            'proj': make_pinned([self.local_ntheta, self.nzobj, self.nobj], dtype='complex64'),
+            'proj': make_pinned([self.local_ntheta, self.nzobj, self.ndobj], dtype='complex64'),
             # Linear shrinkage model, shrink(t) = A*t + B with t = theta_idx/(ntheta-1):
             # tp[dist, 0, axis] = A, tp[dist, 1, axis] = B, axis 0 = y, 1 = x.
             # GLOBAL (identical on every rank, like prb) and tiny, so it lives on
@@ -371,7 +310,7 @@ class Rec:
         if not gen:
             for ge in self.grads, self.etas:
                 ge["pos"]  = make_pinned([self.ndist, self.local_ntheta, 2], dtype='float32')
-                ge["proj"] = make_pinned([self.local_ntheta, self.nzobj, self.nobj], dtype='complex64')
+                ge["proj"] = make_pinned([self.local_ntheta, self.nzobj, self.ndobj], dtype='complex64')
             # vars/grads/etas['prb'] all pinned. gradients_cascade uses a small per-k GPU
             # staging buffer to accumulate y[0]*rho_sq across theta chunks for one dist,
             # then D2H's the slot to grads['prb'][k] after each k's @gpu_batch.
@@ -388,30 +327,27 @@ class Rec:
             for k, v in self.etas.items():
                 if k != "obj":      # obj is zeroed at allocation above
                     v[:] = 0
-        self.proj_tmp    = make_pinned([self.ntheta, self.local_nzobj, self.nobj], dtype='complex64')
+        self.proj_tmp    = make_pinned([self.ntheta, self.local_nzobj, self.ndobj], dtype='complex64')
 
         # Shrinkage as read from /exchange/shrink (the fit target of
-        # init_tp_from_shrink) and the demagnification it implies, per axis
+        # setup_shrink) and the demagnification it implies, per axis
         # ([...,0] = y, [...,1] = x). eff_demag is a diagnostic / data-mask input
         # only: inside the cascade F4 produces demag differentiably from vars['tp'].
         self.shrink_nd = cp.zeros((self.ndist, self.local_ntheta, 2), dtype='float32')
         self.eff_demag = cp.zeros((self.ndist, self.local_ntheta, 2), dtype='float32')
 
-        # t = theta_idx / (ntheta - 1) for this rank's angles, shaped (local_ntheta, 1)
-        # so it is a *proper* (theta-chunked) cascade input that broadcasts over the
-        # two axes. F4 turns (tp, t) into the per-(theta, axis) demagnification.
-        t_global = cp.arange(self.ntheta, dtype='float32') / max(self.ntheta - 1, 1)
-        self.t_local = cp.ascontiguousarray(
-            t_global[self.st_theta:self.end_theta].reshape(-1, 1))
+        # [local_ntheta, 1]: a theta-chunked cascade input for F4
+        self.t_local = cp.asarray(
+            shrink.t_grid(self.ntheta)[self.st_theta:self.end_theta].reshape(-1, 1))
         # [ndist, 2] = (y, x), not [ndist]: demag = (1+shrink)/nm.  Per-axis
-        # HERE rather than at the five F4/dF4/d2F_dF4/gF4/_eff_demag_from_tp
+        # HERE rather than at the five F4/dF4/d2F_dF4/gF4/setup_shrink
         # sites, so the forward operator, both derivatives and the adjoint
         # cannot disagree.
         _nm = np.repeat(np.asarray(self.norm_magnifications,
                                    dtype='float32')[:, None], 2, axis=1)
         self.norm_magnifications_gpu = cp.asarray(_nm, dtype='float32')
 
-        # Out-of-grid detector mask, filled by _build_data_mask in precalc.
+        # Out-of-grid detector mask, filled by setup_mask in precalc.
         # Axis-separable per (dist, angle) -- [..., :nz] rows, [..., nz:]
         # columns, weight = their outer product -- because a dense mask would
         # cost ~30 GB.  All-ones here, so skipping precalc leaves it unmasked.
@@ -423,140 +359,29 @@ class Rec:
         self.mask_box = np.empty((self.ndist, self.local_ntheta, 4), dtype='int32')
         self.mask_box[..., 0], self.mask_box[..., 1] = 0, self.nz
         self.mask_box[..., 2], self.mask_box[..., 3] = 0, self.n
-        # Neutral until a cascade kernel points them at its own chunk, so that
-        # a path calling F0 outside the four batched call sites still sees an
-        # unmasked objective rather than an AttributeError.
+        # [chunk, nz, 1] and [chunk, 1, n] factors of one mask_1d chunk, set by
+        # the cascade kernels; ones until then, so F0 elsewhere is unmasked
         self._mask_y = self._mask_x = cp.ones(1, dtype='float32')
-
-    def _set_mask_chunk(self, mk):
-        """Point the F0 family at one theta-chunk of self.mask_1d for one
-        distance. mk is [chunk, nz + n]; the two factors broadcast against the
-        [chunk, nz, n] detector arrays."""
-        self._mask_y = mk[:, :self.nz, None]
-        self._mask_x = mk[:, None, self.nz:]
-
-    # ------------------------------------------------------------------
-    # Shrinkage: the linear model, and its initialization from the stored
-    # per-projection profile.
-    # ------------------------------------------------------------------
-
-    def init_tp_from_shrink(self, reader=None):
-        """Least-squares fit vars['tp'] to the shrinkage profile in shrink_nd.
-
-        shrink_nd is [ndist, local_ntheta, 2], theta-distributed; the fit is
-        global, so rank 0 gathers it, solves [t, 1] . [A, B] = shrink per
-        (distance, axis) and broadcasts the result. `reader`, when given, is
-        read into shrink_nd first.
-
-        load_shrink_from_mats already produces a profile exactly linear in
-        theta, so RMS_fit is ~0 for every current dataset and rho[3]=0 then
-        reproduces the fixed-shrinkage model bit for bit. A nonzero RMS_fit is
-        the signal that the stored profile is not linear and that the linear
-        model is throwing information away.
-        """
-        if reader is not None:
-            reader.read_shrink(out=self.shrink_nd)
-
-        local_np = cp.asnumpy(self.shrink_nd).astype('float32')   # [ndist, lt, 2]
-        gathered = self.cl_mpi.comm.gather((self.st_theta, local_np), root=0)
-
-        tp_init = np.zeros((self.ndist, 2, 2), dtype='float32')
-        if self.rank == 0:
-            all_shrink = np.zeros((self.ndist, self.ntheta, 2), dtype='float32')
-            for st, arr in gathered:
-                all_shrink[:, st:st + arr.shape[1]] = arr
-            t = np.arange(self.ntheta, dtype='float64') / max(self.ntheta - 1, 1)
-            M = np.column_stack([t, np.ones_like(t)])
-            for d in range(self.ndist):
-                for ax, name in enumerate(('y', 'x')):
-                    y = all_shrink[d, :, ax].astype('float64')
-                    (A_fit, B_fit), res, *_ = np.linalg.lstsq(M, y, rcond=None)
-                    tp_init[d, 0, ax] = A_fit
-                    tp_init[d, 1, ax] = B_fit
-                    resid = float(res[0]) if len(res) else float(
-                        np.sum((M @ np.array([A_fit, B_fit]) - y) ** 2))
-                    rms = float(np.sqrt(resid / self.ntheta))
-                    logger.warning(
-                        f'init_tp_from_shrink: dist={d} axis={name}  '
-                        f'A={A_fit:+.4e} B={B_fit:+.4e}  RMS_fit={rms:.3e}')
-        self.cl_mpi.comm.Bcast(tp_init, root=0)
-        self.vars['tp'][:] = cp.asarray(tp_init)
-        self.tp_init = self.vars['tp'].copy()
-        return self.vars['tp']
-
-    def _shrink_from_tp(self, tp):
-        """[ndist, local_ntheta, 2] shrink implied by tp on this rank's angles."""
-        A = tp[:, 0, :][:, None, :]        # [ndist, 1, 2]
-        B = tp[:, 1, :][:, None, :]
-        return A * self.t_local[None] + B  # t_local[None] is [1, local_ntheta, 1]
-
-    def _eff_demag_from_tp(self, tp):
-        """[ndist, local_ntheta, 2] effective demagnification implied by tp."""
-        return ((1.0 + self._shrink_from_tp(tp))
-                / self.norm_magnifications_gpu[:, None, :])
-
-    def _tp_to_shrink_global(self, tp):
-        """[ntheta, ndist, 2] shrink over ALL angles (host, for plots/logs)."""
-        tp_np = cp.asnumpy(tp) if isinstance(tp, cp.ndarray) else np.asarray(tp)
-        A, B = tp_np[:, 0, :], tp_np[:, 1, :]                       # [ndist, 2]
-        t = np.arange(self.ntheta, dtype='float32') / max(self.ntheta - 1, 1)
-        return (A[None] * t[:, None, None] + B[None]).astype('float32')
-
-    def _tp_to_shrink_local(self, tp):
-        """This rank's slice of _tp_to_shrink_global: [local_ntheta, ndist, 2]."""
-        return self._tp_to_shrink_global(tp)[self.st_theta:self.end_theta]
-
-    def _log_shrink_stats(self, tp, i):
-        """Rank-0 one-liner with the fitted A, B per distance and axis.
-
-        shrink(t) = A*t + B with t = theta_index / (ntheta - 1) in [0, 1], so
-        (A, B) IS the model: B is the shrink at the first angle, A+B at the
-        last, and A alone is the drift across the scan. Reporting the two
-        coefficients is both smaller and more informative than the mean/max of
-        |shrink| this used to print, and it keeps the sign.
-        """
-        if self.rank != 0:
-            return
-        tp_np = cp.asnumpy(tp) if isinstance(tp, cp.ndarray) else np.asarray(tp)
-        A, B  = tp_np[:, 0, :], tp_np[:, 1, :]                      # [ndist, 2]
-        parts = "  ".join(
-            f"d{j}: y=(A={A[j,0]:+.4e} B={B[j,0]:+.4e})"
-            f"  x=(A={A[j,1]:+.4e} B={B[j,1]:+.4e})"
-            for j in range(self.ndist))
-        logger.warning(f"iter={i}: shrink A*t+B  {parts}")
-
-    def _ensure_tp(self, vars):
-        """Back-stop for callers that fill shrink_nd but never fit tp.
-
-        Without it a script written against the fixed-shrinkage API would keep
-        running and silently reconstruct at shrink = 0.
-        """
-        if not bool(cp.any(self.shrink_nd)) or bool(cp.any(vars['tp'])):
-            return
-        if self.rank == 0:
-            logger.warning('shrink_nd is nonzero but vars[tp] is still zero; '
-                           'fitting the linear model now (call '
-                           'init_tp_from_shrink() explicitly to silence this).')
-        self.init_tp_from_shrink()
-
-    def BH(self, writer=None, shrink_gt=None):
+    
+    def BH(self, writer=None):
         vars  = self.vars
         grads = self.grads
         etas  = self.etas
 
-        self.shrink_gt = shrink_gt
         self.precalc(vars)
         self.error_debug(vars, -1)
 
         if self.estimate_rho:
-            self.estimate_rho_coord(vars, grads, etas,
-                                    niter_trial=self.rho_estimate_niter)
+            rho_search.estimate_rho(
+                self, vars, grads, etas, ('obj', 'prb', 'pos', 'tp'),
+                lambda: self.min(vars['prb'], vars['obj'], vars['pos'], vars['proj'], vars['tp']),
+                ["iter", "err", "time"], self.rho_estimate_niter)
 
-        self._iterate(vars, grads, etas, writer)
-        self.postcalc(vars)
+        self.iterate(vars, grads, etas, writer)
+        vars["obj"] *= self.norm_const   # undo precalc's normalization
         return vars
 
-    def _iterate(self, vars, grads, etas, writer=None):
+    def iterate(self, vars, grads, etas, writer=None):
         """Main BH iteration loop. Assumes precalc() has already run."""
         self.time_start = time.time()
         # Positions are frozen while i < pos_start_iter: rho_sq['pos'] = 0 zeroes
@@ -574,285 +399,62 @@ class Rec:
                 if self.check_approx:
                     self.check_approximation(vars, etas, top, bottom, alpha,
                                              i, writer)
-                want = self._is_error_iter(i)
-                res = self.apply_step(vars, etas, alpha, obj_norms=want)
-                if want:
-                    self._record_dobj(res)
+                self.apply_step(vars, etas, alpha)
                 self.log_iter(vars, i, writer)
         self.rho_sq['pos'] = rho_sq_pos   # a run shorter than pos_start_iter
 
-    def estimate_rho_coord(self, vars, grads, etas, niter_trial=16, max_extend=8):
-        """Coordinate search on rho[prb, pos, tp] over a geometric grid
-        {..., init/2, init, 2*init, ...} centred on the current self.rho_sq.
-
-        For each variable in order (prb -> pos -> tp; tp is skipped when it is
-        frozen at rho=0):
-          - Run three short BH trials at rho = {init/2, init, 2*init}
-              (`init` = the current sqrt(rho_sq[v])).
-          - If the middle wins, keep it.
-          - Else extend up (x2, x4, ...) or down (/2, /4, ...) until improvement
-            stops, capped by max_extend rungs.
-          - Adopt the winning value; move on with the winner baked into `base`.
-
-        Each trial restores vars/grads/etas/table/start_iter to the snapshot
-        taken here, runs `_iterate` for niter_trial iterations silently, and
-        scores with self.min(). A trial that blows up (CUDA / RuntimeError, or a
-        non-finite error) scores inf so the search steps past divergent rho.
-
-        Trial errors are memoised on the full rho vector, so the centre probe of
-        the second and third coordinates -- which is the vector that just won
-        the previous one -- is free.
-
-        Updates self.rho_sq in place and restores the state so the outer BH loop
-        starts clean. Costs one extra copy of vars (obj + proj dominate) for the
-        snapshot, and 3..(3 + 2*max_extend) trials of niter_trial iterations per
-        coordinate, minus one for each coordinate after the first.
-        """
-        snap_vars       = {k: v.copy() for k, v in vars.items()}
-        snap_table      = self.table.copy()
-        snap_start_iter = self.start_iter
-        snap_niter      = self.niter
-        snap_error_step = self.error_step
-        snap_ckpt_step  = self.checkpoint_step
-
-        # Silence trial logging / disable checkpoint writes for the duration.
-        self.niter           = niter_trial
-        self.start_iter      = 0
-        # Trials are silent by default; rho_trial_error_step=N logs the error
-        # every N iterations inside each trial, which is the only way to see
-        # whether a bad score is a slow descent or a first-step blow-up.
-        self.error_step      = int(getattr(self, 'rho_trial_error_step', -1))
-        self.checkpoint_step = -1
-
-        def _reset_trial():
-            for k, v in vars.items():
-                v[:] = snap_vars[k]
-            for buf in grads.values(): buf[:] = 0
-            for buf in etas.values():  buf[:] = 0
-            self.table      = pd.DataFrame(columns=["iter", "err", "time", "dobj2", "dobj_rel"])
-            self.start_iter = 0
-
-        def _run_trial(rho_vec):
-            _reset_trial()
-            self.rho_sq = {'obj': rho_vec[0]**2, 'prb': rho_vec[1]**2,
-                           'pos': rho_vec[2]**2, 'tp': rho_vec[3]**2}
-            try:
-                self._iterate(vars, grads, etas, writer=None)
-                err = float(self.min(vars['prb'], vars['obj'], vars['pos'],
-                                     vars['proj'], vars['tp']))
-                if not np.isfinite(err):
-                    err = float('inf')
-            except Exception as e:
-                if self.rank == 0:
-                    logger.warning(f'rho trial {rho_vec} crashed '
-                                   f'({type(e).__name__}: {e}) -> err=inf')
-                err = float('inf')
-            return err
-
-        # Errors keyed by the full rho vector, shared across coordinates: the
-        # winner of one coordinate is exactly the centre probe of the next, so
-        # without this the switch prb->pos->tp re-runs a trial it already has.
-        trial_cache = {}
-
-        def _coord(base, idx, name, init):
-            seen = {}
-            def probe(val):
-                rv  = list(base); rv[idx] = val
-                key = tuple(rv)
-                if key in trial_cache:
-                    e = trial_cache[key]
-                    seen.setdefault(val, e)
-                    if self.rank == 0:
-                        logger.warning(f'  {name}={val:g}  err={e:.4e} (cached)')
-                    return e
-                e = _run_trial(rv)
-                trial_cache[key] = e
-                seen[val] = e
-                if self.rank == 0:
-                    logger.warning(f'  {name}={val:g}  err={e:.4e}')
-                return e
-            e_c  = probe(init)
-            e_up = probe(init * 2)
-            e_dn = probe(init / 2)
-            if e_c <= e_up and e_c <= e_dn:
-                best = init
-            elif e_up < e_dn:
-                cur_v, cur_e = init * 2, e_up
-                for _ in range(max_extend):
-                    nxt = cur_v * 2
-                    e_nxt = probe(nxt)
-                    if e_nxt >= cur_e: break
-                    cur_v, cur_e = nxt, e_nxt
-                best = cur_v
-            else:
-                cur_v, cur_e = init / 2, e_dn
-                for _ in range(max_extend):
-                    nxt = cur_v / 2
-                    e_nxt = probe(nxt)
-                    if e_nxt >= cur_e: break
-                    cur_v, cur_e = nxt, e_nxt
-                best = cur_v
+    def setup_shrink(self, vars):
+        """On the first call, fit tp_init to shrink_nd over all angles (rank 0
+        fits, then broadcasts); a fresh run (tp still zero) starts from it, a
+        resumed one keeps its checkpoint tp.  Then set eff_demag and log tp."""
+        comm = self.cl_mpi.comm
+        if not hasattr(self, 'tp_init') and comm.allreduce(int(bool(cp.any(self.shrink_nd)))):
+            gathered = comm.gather(
+                (self.st_theta, cp.asnumpy(self.shrink_nd).astype('float32')), root=0)
+            tp = np.zeros((self.ndist, 2, 2), dtype='float32')
             if self.rank == 0:
-                logger.warning(f'  -> best {name}={best:g}')
-            return best, sorted(seen.items())
-
-        base = [float(np.sqrt(self.rho_sq[k])) for k in ('obj', 'prb', 'pos', 'tp')]
+                full = np.zeros((self.ndist, self.ntheta, 2), dtype='float32')
+                for st, arr in gathered:
+                    full[:, st:st + arr.shape[1]] = arr
+                tp, rms = shrink.fit(full)
+                for d in range(self.ndist):
+                    for ax, name in enumerate(('y', 'x')):
+                        logger.warning(f'shrink fit: dist={d} axis={name}  '
+                                       f'A={tp[d, 0, ax]:+.4e} B={tp[d, 1, ax]:+.4e}  '
+                                       f'RMS_fit={rms[d, ax]:.3e}')
+            comm.Bcast(tp, root=0)
+            self.tp_init = cp.asarray(tp)
+            if not bool(cp.any(vars['tp'])):
+                vars['tp'][:] = self.tp_init
+        self.eff_demag[:] = ((1.0 + shrink.evaluate(vars['tp'], self.t_local))
+                             / self.norm_magnifications_gpu[:, None, :])
         if self.rank == 0:
-            logger.warning(f'estimate_rho_coord: start from {base}, '
-                           f'niter_trial={niter_trial}')
+            logger.warning(f"iter=-1: shrink A*t+B  {shrink.describe(vars['tp'])}")
 
-        # obj stays at whatever it was; prb, pos and (when free) tp get searched.
-        history = {}
-        base[1], history['prb'] = _coord(base, 1, 'prb', base[1])
-        base[2], history['pos'] = _coord(base, 2, 'pos', base[2])
-        if base[3] > 0:
-            base[3], history['tp'] = _coord(base, 3, 'tp', base[3])
-        else:
-            history['tp'] = []      # frozen: nothing to scale
-
-        # Restore state so the outer BH loop starts clean.
-        _reset_trial()
-        self.table           = snap_table
-        self.start_iter      = snap_start_iter
-        self.niter           = snap_niter
-        self.error_step      = snap_error_step
-        self.checkpoint_step = snap_ckpt_step
-
-        self.rho_sq = {'obj': base[0]**2, 'prb': base[1]**2,
-                       'pos': base[2]**2, 'tp': base[3]**2}
-        self.rho    = list(base)
-        if self.rank == 0:
-            logger.warning(f'estimate_rho_coord: final rho = {base}')
-        return history
-
-    def _build_data_mask(self, vars):
-        """Weight out the detector pixels whose object-grid footprint leaves
-        the grid.
-
-        F3 samples at x = eff_demag*(tx - (n-1)/2) - r_x + (nobj-1)/2 with a
-        cubic B-spline, so a pixel is fully supported only for 1 <= x < nobj-2.
-        Once nobj < n*max(eff_demag) the outer ring back-maps past the edge,
-        where the model is the shift kernel's boundary condition rather than
-        the sample; fitting it just pushes residual into the probe.  Partial
-        support counts as none -- a blend of the two is wrong in its own way.
-
-        The support is one rectangle PER (distance, angle), asymmetric about
-        the detector centre because it follows the sample.  Collapsing them to
-        one worst-case centred box threw away half the detector at 300 px of
-        displacement.  Stored as two 1-D factors plus the box they came from;
-        a dense array would be 30 GB per rank at bin 0.
-
-        Frozen for the level: rebuilding it mid-run would move F between
-        iterations and break F0's differentiability in pos.  Both inputs are
-        taken at their initial value and mask_oob_margin is the slack that
-        keeps the box valid as they drift (~1.2 px over 256 iterations).
-        """
+    def setup_mask(self, vars):
+        """Fill mask_1d/mask_box once per level from the initial pos and
+        eff_demag; mask_oob_margin covers the drift.  See data_mask."""
         margin = float(getattr(self, 'mask_oob_margin', 2.0))
-        enabled = bool(getattr(self, 'mask_oob', True))
-        if not enabled:
+        ndobj = int(getattr(self, 'ndobj', self.nobj))  # test stubs lack ndobj
+        if not getattr(self, 'mask_oob', True):
             self.mask_1d[:] = 1
             self.mask_box[..., 0], self.mask_box[..., 1] = 0, self.nz
             self.mask_box[..., 2], self.mask_box[..., 3] = 0, self.n
             if self.rank == 0:
                 logger.warning("data mask: disabled (mask_oob=False)")
             return
-
-        # eff_demag is [ndist, local_ntheta, 2] and pos is [ndist, local_ntheta, 2],
-        # both already this rank's own angles -- there is nothing to reduce over
-        # ranks any more, each box depends only on its own (dist, angle).
-        ed  = cp.asnumpy(self.eff_demag).astype('float64')          # (y, x)
-        pos = np.asarray(vars['pos'], dtype='float64')              # (y, x)
-
-        ax = np.arange(self.n,  dtype='float64') - (self.n  - 1) * 0.5
-        ay = np.arange(self.nz, dtype='float64') - (self.nz - 1) * 0.5
-
-        # A tap set {floor(v)-1 .. floor(v)+2} fits in [0, N-1] iff 1 <= v < N-2.
-        # Both ends carry the margin, so the box stays valid as pos drifts either way.
-        def _axis(idx, ed_a, pos_a, N):
-            # v[t, i] = ed[t]*idx[i] - pos[t] + (N-1)/2
-            v = ed_a[:, None] * idx[None, :] - pos_a[:, None] + (N - 1) * 0.5
-            return (v >= 1.0 + margin) & (v < (N - 2) - margin)
-
-        for k in range(self.ndist):
-            my = _axis(ay, ed[k, :, 0], pos[k, :, 0], self.nzobj)   # [ntheta, nz]
-            mx = _axis(ax, ed[k, :, 1], pos[k, :, 1], self.nobj)   # [ntheta, n]
-            self.mask_1d[k, :, :self.nz] = my
-            self.mask_1d[k, :, self.nz:] = mx
-            for m, o in ((my, 0), (mx, 2)):
-                cnt = m.sum(axis=1)
-                self.mask_box[k, :, o]     = np.where(cnt > 0, m.argmax(axis=1), 0)
-                self.mask_box[k, :, o + 1] = self.mask_box[k, :, o] + cnt
-
-        # Kept fraction per (dist, angle), and the fraction the old single
-        # centred rectangle would have kept, for comparison.
-        if self.local_ntheta > 0:
-            loc = (self.mask_1d[:, :, :self.nz].mean(axis=2)
-                   * self.mask_1d[:, :, self.nz:].mean(axis=2))     # [ndist, ntheta]
-            stat = np.stack([loc.sum(axis=1), loc.min(axis=1), loc.max(axis=1),
-                             np.full(self.ndist, float(self.local_ntheta))])
-            gl = np.concatenate([ed.max(axis=1).ravel(),
-                                 np.abs(pos).max(axis=1).ravel()])
-        else:
-            # neutral elements, so a rank holding no angles does not drag the
-            # min to 0 or the max to 1
-            stat = np.stack([np.zeros(self.ndist), np.full(self.ndist, np.inf),
-                             np.full(self.ndist, -np.inf), np.zeros(self.ndist)])
-            gl   = np.zeros(4 * self.ndist)
-        stat = np.ascontiguousarray(stat, dtype='float64')
-        self.cl_mpi.comm.Allreduce(MPI.IN_PLACE, stat[0], op=MPI.SUM)
-        self.cl_mpi.comm.Allreduce(MPI.IN_PLACE, stat[1], op=MPI.MIN)
-        self.cl_mpi.comm.Allreduce(MPI.IN_PLACE, stat[2], op=MPI.MAX)
-        self.cl_mpi.comm.Allreduce(MPI.IN_PLACE, stat[3], op=MPI.SUM)
-        gl = gl.astype('float64')
-        self.cl_mpi.comm.Allreduce(MPI.IN_PLACE, gl, op=MPI.MAX)
-
-        empty = int((self.mask_box[..., 1] <= self.mask_box[..., 0]).sum()
-                    + (self.mask_box[..., 3] <= self.mask_box[..., 2]).sum())
-        empty = self.cl_mpi.comm.allreduce(empty, op=MPI.SUM)
-
-        if self.rank == 0:
-            mean = stat[0] / np.maximum(stat[3], 1)
-            ed_max = gl[:2 * self.ndist].reshape(self.ndist, 2)
-            r_max  = gl[2 * self.ndist:].reshape(self.ndist, 2)
-            cx, cy = (self.nobj - 1) * 0.5, (self.nzobj - 1) * 0.5
-            hx = min(cx - 1.0, (self.nobj - 3) - cx)
-            hy = min(cy - 1.0, (self.nzobj - 3) - cy)
-            for k in range(self.ndist):
-                # what one centred rectangle over the global worst case would keep
-                gx = (ed_max[k, 1] * np.abs(ax) <= hx - r_max[k, 1] - margin).mean()
-                gy = (ed_max[k, 0] * np.abs(ay) <= hy - r_max[k, 0] - margin).mean()
-                logger.warning(
-                    f"data mask dist {k}: eff_demag<=(y {ed_max[k,0]:.5f}, "
-                    f"x {ed_max[k,1]:.5f}) |pos|<={r_max[k].max():.2f}px "
-                    f"margin={margin:g}px -> per-angle keeps "
-                    f"{100 * mean[k]:.1f}% of the pixels "
-                    f"(min {100 * stat[1][k]:.1f}%, max {100 * stat[2][k]:.1f}%; "
-                    f"one shared centred box would keep {100 * gx * gy:.1f}%)")
-            logger.warning(
-                f"data mask: keeps {100 * mean.mean():.1f}% of the data. F0 still "
-                f"divides by the FULL ntheta*ndist*nz*n, so reported errors scale "
-                f"with that fraction and are not comparable with an unmasked run "
-                f"-- or with a run made before the mask went per-angle.")
-            if mean.mean() < 0.999:
-                logger.warning(
-                    f"data mask: nobj={self.nobj} < n*max(eff_demag_x)="
-                    f"{self.n * ed_max[:, 1].max():.0f}, or the sample moves too far "
-                    f"across it; the discarded pixels are real measurements that "
-                    f"only a larger object grid can use.")
-            if empty:
-                logger.warning(
-                    f"data mask: {empty} (dist, angle, axis) boxes are EMPTY -- "
-                    f"those projections contribute nothing to the data fit.")
+        geo = (cp.asnumpy(self.eff_demag), vars['pos'],
+               self.n, self.nz, ndobj, self.nzobj, margin)
+        self.mask_1d[:], self.mask_box[:] = data_mask.build(*geo)
+        data_mask.report(self.mask_1d, self.mask_box, *geo, self.cl_mpi.comm)
 
     def precalc(self, vars):
         """One-time setup at the start of BH: shrinkage, obj normalization,
         pos snapshot, initial proj from fwd_tomo + redist."""
-        self._ensure_tp(vars)
-        self.eff_demag[:] = self._eff_demag_from_tp(vars['tp'])
-        self._build_data_mask(vars)
+        self.setup_shrink(vars)
+        self.setup_mask(vars)
         if not hasattr(self, 'tp_init'):
             self.tp_init = vars['tp'].copy()
-        self._log_shrink_stats(vars['tp'], -1)
 
         # normalize obj to work with normal operators (restored at BH exit)
         vars["obj"] /= self.norm_const
@@ -863,10 +465,6 @@ class Rec:
 
         self.fwd_tomo(vars["obj"], out=self.proj_tmp)
         self.redist(self.proj_tmp, vars['proj'])
-
-    def postcalc(self, vars):
-        """Restore obj normalization after the BH loop (inverse of precalc)."""
-        vars["obj"] *= self.norm_const
 
     def compute_gradient(self, vars, grads):
         """gradients_cascade + propagate the obj-side gradient through
@@ -879,19 +477,9 @@ class Rec:
             self.redist(self.proj_tmp, grads['proj'])
 
     def compute_step(self, vars, grads, etas, i):
-        """One CG step: update the search direction with the new beta and
-        return (alpha, top, bottom). Fused single-sweep route when eligible
-        (see the `fused_hessian` note on the class), classic three-sweep route
-        otherwise."""
-        if self.fused_hessian:
-            return self._compute_step_fused(vars, grads, etas, i)
-        beta = self.compute_beta(vars, grads, etas, i)
-        return self.compute_alpha(vars, grads, etas, beta)
-
-    def _compute_step_fused(self, vars, grads, etas, i):
-        """beta and alpha from ONE cascade sweep instead of three."""
+        """One CG step: beta, the etas update and alpha from a single sweep,
+        using B(e_new, e_new) = beta^2 B(e,e) - 2 beta B(g,e) + B(g,g)."""
         with nvtx.annotate(":::BH:calc_step"):
-            check = getattr(self, 'check_fused_hessian', False)
 
             # Reduce BEFORE expanding `bottom` below: the expansion folds B(g,e)
             # and B(e,g) into one 2*beta*Bge term, and for the regularization those
@@ -906,13 +494,9 @@ class Rec:
             # descent direction, so dropping it restarts CG.
             beta = 0.0 if i == self.start_iter else max(Bge / Qee, 0.0)
 
-            if check and i > self.start_iter:
-                ref_beta = self._ref_beta(vars, grads, etas)
-                self._log_fused_check(i, "beta", beta, ref_beta)
-
             # etas <- beta*etas - grads. Must run *after* the sweep: it
             # overwrites the direction the sweep just read (e_pad views it).
-            top, = self.allreduce_scalars(self._update_etas(grads, etas, beta))
+            top, = self.allreduce_scalars(self.update_etas(grads, etas, beta))
 
             bottom = beta * beta * Qee - 2.0 * beta * Bge + Qgg
             # A Schur complement (Qgg - Bge^2/Qee): positive quantities that nearly
@@ -920,12 +504,6 @@ class Rec:
             # (nonconvex) or on heavy cancellation.
             scale = abs(beta * beta * Qee) + abs(2.0 * beta * Bge) + abs(Qgg)
             nonconvex = not bottom > 1e-6 * scale
-
-            if check:
-                # etas holds the updated direction, so this is exactly the
-                # sweep compute_alpha would have run.
-                ref_bottom = self.allreduce_scalars(self.hessian(vars, etas, etas))[0]
-                self._log_fused_check(i, "bottom", bottom, ref_bottom)
 
             if nonconvex:
                 # The quadratic model along eta is concave or flat, so
@@ -941,19 +519,7 @@ class Rec:
             alpha = top / bottom
         return alpha, top, bottom
 
-    def _ref_beta(self, vars, grads, etas):
-        """beta the classic way — two extra sweeps. Verification only."""
-        t, b = self.allreduce_scalars(self.hessian(vars, grads, etas),
-                                      self.hessian(vars, etas, etas))
-        return t / b
-
-    def _log_fused_check(self, i, name, got, ref):
-        """Report |fused - measured| / |measured| for the fused-step check."""
-        rel = abs(got - ref) / abs(ref) if ref != 0 else abs(got)
-        logger.info(f"iter={i}: fused-check {name:>6}  fused={got:+.9e}  "
-                    f"measured={ref:+.9e}  rel={rel:.3e}")
-
-    def _update_etas(self, grads, etas, beta):
+    def update_etas(self, grads, etas, beta):
         """etas <- beta*etas - grads for every variable, returning the local
         alpha numerator -<eta_new, grad>/rho^2 summed over obj/pos (+prb and tp
         on rank 0)."""
@@ -974,80 +540,10 @@ class Rec:
         self.linear_batch(etas['proj'], grads['proj'], beta, -1)
         return top
 
-    def compute_beta(self, vars, grads, etas, i):
-        """CG coefficient beta = <grad, H·eta> / <eta, H·eta>.
-        Returns 0 on the first iter (pure steepest descent)."""
-        if i == self.start_iter:
-            return 0
-        with nvtx.annotate(":::BH:calc beta"):
-            top    = self.hessian(vars, grads, etas)
-            bottom = self.hessian(vars, etas, etas)
-            top, bottom = self.allreduce2(top, bottom)
-            return top / bottom
-
-    def compute_alpha(self, vars, grads, etas, beta):
-        """Update the search direction (etas) with the new beta, then compute
-        the step size alpha. Returns (alpha, top, bottom); top/bottom are
-        forwarded to check_approximation."""
-        with nvtx.annotate(":::BH:calc_alpha"):
-            top = self._update_etas(grads, etas, beta)
-            bottom = self.hessian(vars, etas, etas)
-            top, bottom = self.allreduce2(top, bottom)
-            if not bottom > 0.0:
-                # Same non-convex case the fused route guards; see
-                # _compute_step_fused.
-                logger.warning(
-                    f"non-convex alpha denominator bottom={bottom:.6e} "
-                    f"-- stepping along |bottom| instead of taking alpha<0")
-                bottom = abs(bottom) if bottom != 0.0 else 1.0
-            alpha = top / bottom
-        return alpha, top, bottom
-
-    def apply_step(self, vars, etas, alpha, obj_norms=False):
-        """var ← var + alpha·eta for every variable.
-
-        With obj_norms, also returns (‖obj^{n+1} − obj^n‖², ‖obj^{n+1}‖²) as
-        LOCAL sums for the caller to allreduce.  The step is exactly
-        alpha·etas['obj'], which is already resident, so no copy of the previous
-        object is needed; the two reductions ride along inside the object's own
-        update pass, which streams both arrays anyway.  Zero extra memory and no
-        extra host↔device traffic.
-        """
-        out = None
-        for v in ("obj", "prb", "pos", "proj", "tp"):
-            if v == "obj" and obj_norms:
-                out = self._apply_step_obj(vars, etas, alpha)
-            else:
-                self.linear_batch(vars[v], etas[v], 1, alpha)
-        return out
-
-    def _apply_step_obj(self, vars, etas, alpha):
-        """obj <- obj + alpha*eta_obj, accumulating ||eta_obj||^2 and
-        ||obj_new||^2 in the same streaming pass.
-
-        Returns the LOCAL (alpha^2*||eta_obj||^2, ||obj_new||^2); this rank owns
-        only its z slab.  float64 accumulators, unlike the float32 ones in
-        Chunking.redot_batch: this is a sum of ~nzobj/nchunk same-sign chunk
-        norms over up to 3e10 voxels, and float32 would eat ~1e-4 of it.  They
-        are 0-d scalars, so the extra bytes are free -- and 0-d, not (1,), so
-        gpu_batch can never mistake them for chunked outputs."""
-        x, y = vars['obj'], etas['obj']
-        a2 = float(alpha) ** 2
-        if isinstance(x, cp.ndarray):
-            _axpby(x, x, y, 1, alpha)
-            return a2 * float(redot(y, y).get()), float(redot(x, x).get())
-
-        d2 = cp.zeros((), dtype="float64")
-        o2 = cp.zeros((), dtype="float64")
-
-        @self.gpu_batch(axis_out=0, axis_inp=0, nout=3)
-        def _step_obj(self, out, d2, o2, x, y, alpha):
-            _axpby(out, x, y, 1, alpha)
-            d2[...] += redot(y, y)
-            o2[...] += redot(out, out)
-
-        _step_obj(self, x, d2, o2, x, y, alpha)
-        return a2 * float(d2.get()[()]), float(o2.get()[()])
+    def apply_step(self, vars, etas, alpha):
+        """var <- var + alpha*eta for every variable."""
+        for v in vars:
+            self.linear_batch(vars[v], etas[v], 1, alpha)
 
     def log_iter(self, vars, i, writer):
         """Error logging + visualization debug for this iter."""
@@ -1055,97 +551,6 @@ class Rec:
             self.error_debug(vars, i)
         with nvtx.annotate(":::BH:vis_debug", color='gray'):
             self.vis_debug(vars, i, writer)
-        # Cache hit/miss for this iter.  Always drained so the counts stay
-        # per-iteration rather than cumulative; only logged on debug_step.
-        ch, cm = self.cl_shift.coeff_cache_stats(reset=True)
-        ah, am = self.apply_F_cache_stats(reset=True)
-        if self.rank == 0 and self.debug_step != -1 and i % self.debug_step == 0:
-            logger.info(f"iter={i}: coeff_cache    hits={ch} misses={cm}")
-            logger.info(f"iter={i}: apply_F_cache  hits={ah} misses={am}")
-
-    def hessian(self, vars, grads, etas):
-        """Hessian for the full functional, is a sum of 3 terms:
-        1. main data fit term calcuated with the cascade rule,
-        2. probe fit term,
-        3. regularization term
-
-        All three addends are LOCAL; the caller allreduces the sum once. The
-        regularization term takes its second direction from the stored e_pad
-        (which views etas['obj']), not from the `etas` argument."""
-        with nvtx.annotate("hessian"):
-            w = self.hessian_cascade(vars, grads, etas)
-            if self.rank == 0 and hasattr(self, 'cl_prb_term'):
-                w += self.cl_prb_term.hessian(vars["prb"], grads["prb"], etas["prb"])
-            if hasattr(self, 'cl_lap_term'):
-                w += self.cl_lap_term.hessian(grads["obj"])
-        return w
-
-    @timer
-    def hessian_cascade(self, vars, grads, etas):
-        """"Cascade computation of the hessian for the main term, following the
-            composition rule (Carlsson, 2025). Distances run INSIDE the
-            theta-chunk loop, ndistchunk at a time, so one upload of the x/y/z
-            proj chunks serves ndistchunk distances. `out` is a scalar cupy
-            accumulator across every chunk and every k."""
-
-        out = cp.zeros(1, dtype="float32")
-        # Identity check on un-sliced pinned arrays (slices per-k would never be `is`-equal).
-        y_is_z = grads['prb'] is etas['prb']
-
-        for k0, k1 in self._dist_groups():
-            nd = k1 - k0
-            self._assert_dist_group(nd)
-
-            @self.gpu_batch(axis_out=0, axis_inp=0, nout=1)
-            def _hess_dists(self, out, *a):
-                # proper inputs: nd*(d, x_pos, y_pos, z_pos, mask), the t chunk,
-                # then the three dist-independent proj chunks; non-proper: the
-                # three [nd, nz, n] prb bundles and the three [nd, 2, 2] tp bundles.
-                d     = a[0 * nd:1 * nd]
-                x_pos = a[1 * nd:2 * nd]
-                y_pos = a[2 * nd:3 * nd]
-                z_pos = a[3 * nd:4 * nd]
-                mask  = a[4 * nd:5 * nd]
-                t                      = a[5 * nd]
-                x_proj, y_proj, z_proj = a[5 * nd + 1:5 * nd + 4]
-                x_prb,  y_prb,  z_prb  = a[5 * nd + 4:5 * nd + 7]
-                x_tp,   y_tp,   z_tp   = a[5 * nd + 7:5 * nd + 10]
-
-                # coeff(proj) is distance-independent, so the B-spline prefilter
-                # of each of the three proj chunks is computed once here and
-                # reused by every k below -- nd x fewer full-grid FFT pairs.
-                self.cl_shift.coeff_cache_reset()
-                self._t_chunk = t
-                for j in range(nd):
-                    self._dist_idx = k0 + j
-                    self._set_mask_chunk(mask[j])
-                    # apply_F results ARE distance-dependent: reset per k, or nd
-                    # detector-plane cascade states would pile up.
-                    self.apply_F_cache_reset()
-                    x = [x_prb[j], x_proj, x_pos[j], x_tp[j]]
-                    y = [y_prb[j], y_proj, y_pos[j], y_tp[j]]
-                    z = y if y_is_z else [z_prb[j], z_proj, z_pos[j], z_tp[j]]
-                    w = [None, None, None, None]
-                    for id in range(1, len(self.F))[::-1]:
-                        w = self.d2F_dF[id](x, y, z, w)
-                        fx, y = self.dF[id](x, y)
-                        z = y if y_is_z else self.dF[id](x, z, return_x=False)
-                        x = fx
-                    out[:] += self.d2F_dF[0](x, y, z, w, d[j])
-
-            ks = range(k0, k1)
-            _hess_dists(self, out,
-                        *[self.data[k]      for k in ks],
-                        *[vars['pos'][k]    for k in ks],
-                        *[grads['pos'][k]   for k in ks],
-                        *[etas['pos'][k]    for k in ks],
-                        *[self.mask_1d[k]   for k in ks],
-                        self.t_local,
-                        vars['proj'], grads['proj'], etas['proj'],
-                        vars['prb'][k0:k1], grads['prb'][k0:k1], etas['prb'][k0:k1],
-                        vars['tp'][k0:k1],  grads['tp'][k0:k1],  etas['tp'][k0:k1])
-
-        return out[0].get()
 
     def hessian3(self, vars, grads, etas):
         """{B(g,g), B(g,e), B(e,e)} — the same three terms hessian() sums, but
@@ -1172,18 +577,8 @@ class Rec:
 
     @timer
     def hessian_cascade3(self, vars, grads, etas):
-        """The three bilinear forms {B(g,g), B(g,e), B(e,e)} of the main term
-        from ONE cascade sweep.
-
-        Same composition rule (Carlsson, 2025) as hessian_cascade, but the
-        x-chain — the part that streams vars/grads/etas['proj'] and `data` over
-        PCIe, i.e. essentially all of the cost — is advanced once and shared by
-        all three pairs instead of being recomputed per call.
-
-        `out` is a 3-element cupy accumulator. Chunking classifies it as a
-        *non-proper* output (its axis-0 length is not the chunk's theta count)
-        and hands it whole to every chunk, exactly as it does the scalar in
-        hessian_cascade."""
+        """{B(g,g), B(g,e), B(e,e)} of the main term from one cascade sweep
+        (Carlsson, 2025); `out` is a 3-element non-proper accumulator."""
 
         # ...which relies on 3 != the chunked axis length. Only violated by a
         # degenerate decomposition, but a silent mis-slice would be very hard
@@ -1192,9 +587,8 @@ class Rec:
 
         out = cp.zeros(3, dtype="float32")
 
-        for k0, k1 in self._dist_groups():
+        for k0, k1 in self.dist_groups:
             nd = k1 - k0
-            self._assert_dist_group(nd)
 
             @self.gpu_batch(axis_out=0, axis_inp=0, nout=1)
             def _hess3_dists(self, out, *a):
@@ -1217,8 +611,8 @@ class Rec:
                 self._t_chunk = t
                 for j in range(nd):
                     self._dist_idx = k0 + j
-                    self._set_mask_chunk(mask[j])
-                    self.apply_F_cache_reset()   # per dist: cascade states are per-dist
+                    self._mask_y, self._mask_x = mask[j][:, :self.nz, None], mask[j][:, None, self.nz:]
+                    self._apply_F_cache = {}   # per dist: cascade states are per-dist
                     x = [x_prb[j], x_proj, x_pos[j], x_tp[j]]
                     g = [g_prb[j], g_proj, g_pos[j], g_tp[j]]
                     e = [e_prb[j], e_proj, e_pos[j], e_tp[j]]
@@ -1269,11 +663,6 @@ class Rec:
         # part2, parallelization over object slices: adjoint Radon
         self.adj_tomo(grads['obj'], self.proj_tmp)
         if hasattr(self, 'cl_lap_term'):
-            # Unlike the probe term below, this adds its gradient WITHOUT
-            # rho_sq['obj'], which the misfit half of grads['obj'] carries.
-            # The two halves match only because rho[obj] = 1.0 everywhere
-            # here; setting it otherwise means scaling this call (and
-            # checking cl_lap_term.hessian/hessian3) the way the probe is.
             self.cl_lap_term.gradient(grads['obj'])
 
         if self.rank == 0 and hasattr(self, 'cl_prb_term'):
@@ -1303,11 +692,10 @@ class Rec:
         grads['prb'][:]  = 0   # each k writes its own slot
         grads['tp'][:]   = 0   # accumulated over theta chunks AND ranks
 
-        groups = self._dist_groups()
+        groups = self.dist_groups
         for gi, (k0, k1) in enumerate(groups):
             nd   = k1 - k0
             last = (gi == len(groups) - 1)
-            self._assert_dist_group(nd)
 
             @self.gpu_batch(axis_out=0, axis_inp=0, nout=nd + 3)
             def _grad_dists(self, gradproj_out, *a):
@@ -1339,8 +727,8 @@ class Rec:
                 self._t_chunk = t
                 for j in range(nd):
                     self._dist_idx = k0 + j
-                    self._set_mask_chunk(mask[j])
-                    self.apply_F_cache_reset()   # per dist: cascade states are per-dist
+                    self._mask_y, self._mask_x = mask[j][:, :self.nz, None], mask[j][:, None, self.nz:]
+                    self._apply_F_cache = {}   # per dist: cascade states are per-dist
                     x = [prb[j], proj, pos[j], tp[j]]
                     y = d[j]
                     for id in range(len(self.gF)):
@@ -1399,7 +787,7 @@ class Rec:
 
         Memoized recursively by (id(x), from_level): within one cascade pass gF0..gFN
         share the same outer x, so without caching F3 would be re-evaluated N times and
-        F2 (N-1) times etc. MUST be paired with apply_F_cache_reset() per chunk —
+        F2 (N-1) times etc. MUST be reset (self._apply_F_cache = {}) per chunk —
         id() can be reused across distinct objects once an earlier one is GC'd.
         """
         if from_level >= len(self.F):
@@ -1407,18 +795,13 @@ class Rec:
         key = (id(x), from_level)
         cached = self._apply_F_cache.get(key)
         if cached is not None:
-            self._apply_F_hits += 1
             return cached
-        self._apply_F_misses += 1
         upstream = self.apply_F_from(x, from_level + 1)
         result = self.F[from_level](upstream)
         self._apply_F_cache[key] = result
         return result
 
-    def apply_F_cache_reset(self):
-        self._apply_F_cache = {}
-
-    def _zero_like_cached(self, a):
+    def zero_like_cached(self, a):
         """Read-only all-zeros buffer shaped like `a`. Cached: d2F_dF3's
         fallback branches would otherwise allocate an object-plane slab on every
         call, three times per (chunk, distance) in hessian_cascade3."""
@@ -1429,12 +812,6 @@ class Rec:
             self._zero_buf_cache[key] = z
         return z
 
-    def apply_F_cache_stats(self, reset=False):
-        stats = (self._apply_F_hits, self._apply_F_misses)
-        if reset:
-            self._apply_F_hits = 0
-            self._apply_F_misses = 0
-        return stats
 
 
     ####### F0(x0) = 1/n \|m . g(K|x0|^2, d)\|_2^2
@@ -1448,23 +825,6 @@ class Rec:
     # d is the measured INTENSITY in both.  W sits INSIDE the outer K, so the
     # p-weighted terms must not be masked again.  See docs/source/pipeline.md
     # for the derivation and for which model to pick.
-
-    # Floor on a = sqrt(K|x|^2) in the amplitude model's two denominators, so
-    # the s/(4a^3) curvature cannot diverge where the model predicts no signal.
-    _AMP_FLOOR = np.float32(1e-3)
-
-    def _blur(self, x):
-        """K x, the one Gaussian on the detector intensity, identity if unset.
-
-        K^T = K (see _psf_blur), so this one call serves both directions."""
-        return x if self.psf_w is None else _psf_blur(x, self.psf_w)
-
-    # ---- the misfit and its derivatives: ONE function per model -----------
-    # DEBUG MODE (2026-09-15): unfused, with *_int and *_amp written out
-    # separately so each formula can be read and stepped into on its own.
-    # The @cp.fuse()d version is in git and is faster -- these kernels are
-    # bandwidth-bound; restore it before any production run.
-    # F0/dF0/d2F_dF0/gF0 are one-line dispatchers on self.model.
 
     def F0(self, x, d):
         """In: (x0), Out: const.  Dispatch on self.model."""
@@ -1490,7 +850,7 @@ class Rec:
     def F0_int(self, x, d):
         """F0 = 1/N sum W (J - d)^2,   J = K|x|^2,  W = my*mx."""
         W = self._mask_y * self._mask_x
-        J = self._blur(reprod(x, x))
+        J = _psf_blur(reprod(x, x), self.psf_w)
         t = J - d
         return 1 / self.data_size * cp.sum(W * t * t)
 
@@ -1498,8 +858,8 @@ class Rec:
     def dF0_int(self, x, y, d):
         """dF0[y] = 4/N sum p Re(conj(x) y),   p = K[W (J - d)]."""
         W = self._mask_y * self._mask_x
-        J = self._blur(reprod(x, x))
-        p = self._blur(W * (J - d))
+        J = _psf_blur(reprod(x, x), self.psf_w)
+        p = _psf_blur(W * (J - d), self.psf_w)
         return 4 / self.data_size * redot(p * x, y)
 
     @nvtx.annotate("d2F0_dF0_int", color="purple")
@@ -1512,9 +872,9 @@ class Rec:
                                             them; the curvature weight is 1
         """
         W = self._mask_y * self._mask_x
-        J = self._blur(reprod(x, x))
-        p = self._blur(W * (J - d))
-        t = self._blur(W * self._blur(reprod(x, z)))
+        J = _psf_blur(reprod(x, x), self.psf_w)
+        p = _psf_blur(W * (J - d), self.psf_w)
+        t = _psf_blur(W * _psf_blur(reprod(x, z), self.psf_w), self.psf_w)
         v = 2 * t * reprod(x, y) + p * reprod(z, y)
         if w is not None:
             v += p * reprod(x, w)
@@ -1526,19 +886,19 @@ class Rec:
         d = y
         x = self.apply_F_from(x, 1)
         W = self._mask_y * self._mask_x
-        J = self._blur(reprod(x, x))
-        p = self._blur(W * (J - d))
+        J = _psf_blur(reprod(x, x), self.psf_w)
+        p = _psf_blur(W * (J - d), self.psf_w)
         return (np.float32(4 / self.data_size) * p) * x
 
     # ---- amplitude model:  F0 = 1/N sum W (a - sqrt(d))^2,  a = sqrt(K|x|^2)
-    # a is floored at _AMP_FLOOR wherever it appears in a DENOMINATOR (the two
-    # derivatives); F0 itself is left exact.
+    # a is floored at 1e-3 wherever it is a DENOMINATOR (the two derivatives),
+    # so s/(4a^3) cannot diverge where no signal is predicted; F0 stays exact.
 
     @nvtx.annotate("F0_amp", color="green")
     def F0_amp(self, x, d):
         """F0 = 1/N sum W (sqrt(J) - sqrt(d))^2,   J = K|x|^2,  W = my*mx."""
         W = self._mask_y * self._mask_x
-        J = self._blur(reprod(x, x))
+        J = _psf_blur(reprod(x, x), self.psf_w)
         t = cp.sqrt(J) - cp.sqrt(d)
         return 1 / self.data_size * cp.sum(W * t * t)
 
@@ -1547,9 +907,9 @@ class Rec:
         """dF0[y] = 4/N sum p Re(conj(x) y),   p = K[W (a - sqrt(d))/(2a)],
         a = max(sqrt(J), floor)."""
         W = self._mask_y * self._mask_x
-        J = self._blur(reprod(x, x))
-        a = cp.maximum(cp.sqrt(J), self._AMP_FLOOR)
-        p = self._blur(W * 0.5 * (1.0 - cp.sqrt(d) / a))
+        J = _psf_blur(reprod(x, x), self.psf_w)
+        a = cp.maximum(cp.sqrt(J), np.float32(1e-3))
+        p = _psf_blur(W * 0.5 * (1.0 - cp.sqrt(d) / a), self.psf_w)
         return 4 / self.data_size * redot(p * x, y)
 
     @nvtx.annotate("d2F0_dF0_amp", color="purple")
@@ -1566,11 +926,11 @@ class Rec:
         W = self._mask_y * self._mask_x
         # J is built once and kept live: the curvature weight needs it as well
         # as p does.  u is the INNER convolution of the t term.
-        J = self._blur(reprod(x, x))
-        u = self._blur(reprod(x, z))
-        a = cp.maximum(cp.sqrt(J), self._AMP_FLOOR)
-        p = self._blur(W * 0.5 * (1.0 - cp.sqrt(d) / a))
-        t = self._blur(W * (0.25 * cp.sqrt(d) / (a * a * a)) * u)
+        J = _psf_blur(reprod(x, x), self.psf_w)
+        u = _psf_blur(reprod(x, z), self.psf_w)
+        a = cp.maximum(cp.sqrt(J), np.float32(1e-3))
+        p = _psf_blur(W * 0.5 * (1.0 - cp.sqrt(d) / a), self.psf_w)
+        t = _psf_blur(W * (0.25 * cp.sqrt(d) / (a * a * a)) * u, self.psf_w)
         v = 2 * t * reprod(x, y) + p * reprod(z, y)
         if w is not None:
             v += p * reprod(x, w)
@@ -1582,9 +942,9 @@ class Rec:
         d = y
         x = self.apply_F_from(x, 1)
         W = self._mask_y * self._mask_x
-        J = self._blur(reprod(x, x))
-        a = cp.maximum(cp.sqrt(J), self._AMP_FLOOR)
-        p = self._blur(W * 0.5 * (1.0 - cp.sqrt(d) / a))
+        J = _psf_blur(reprod(x, x), self.psf_w)
+        a = cp.maximum(cp.sqrt(J), np.float32(1e-3))
+        p = _psf_blur(W * 0.5 * (1.0 - cp.sqrt(d) / a), self.psf_w)
         return (np.float32(4 / self.data_size) * p) * x
 
 
@@ -1723,7 +1083,7 @@ class Rec:
     @nvtx.annotate("F3", color="green")
     def F3(self, x):
         """In: (x31, x32, x33, x34)  Out: (x21,x22). Per-dist; uses self._dist_idx."""
-        x31, x32, x33, x34 = x  # x32: [chunk, nzobj, nobj] dist-agnostic, x33/x34: [chunk, 2]
+        x31, x32, x33, x34 = x  # x32: [chunk, nzobj, ndobj] dist-agnostic, x33/x34: [chunk, 2]
         c   = self.cl_shift.coeff_cached(x32)
         x22 = self.cl_shift.curlySc(c, x33, x34)
         return [x31, x22]
@@ -1768,9 +1128,9 @@ class Rec:
 
         if w32 is not None or w33 is not None or w34 is not None:
             cw   = (self.cl_shift.coeff_cached(w32) if w32 is not None
-                    else self._zero_like_cached(c))
-            w33u = w33 if w33 is not None else self._zero_like_cached(x33)
-            w34u = w34 if w34 is not None else self._zero_like_cached(x34)
+                    else self.zero_like_cached(c))
+            w33u = w33 if w33 is not None else self.zero_like_cached(x33)
+            w34u = w34 if w34 is not None else self.zero_like_cached(x34)
             y22 += self.cl_shift.dcurlySmc(c, x33, x34, cw, w33u, w34u)
 
         return [w31, y22]
@@ -1862,9 +1222,8 @@ class Rec:
             tp = self.vars['tp']
         out = cp.zeros(1, dtype="float32")
 
-        for k0, k1 in self._dist_groups():
+        for k0, k1 in self.dist_groups:
             nd = k1 - k0
-            self._assert_dist_group(nd)
 
             @self.gpu_batch(axis_out=0, axis_inp=0, nout=1)
             def _min_dists(self, out, c_proj, *a):
@@ -1878,8 +1237,8 @@ class Rec:
                 self._t_chunk = c_t
                 for j in range(nd):
                     self._dist_idx = k0 + j
-                    self._set_mask_chunk(c_mask[j])
-                    self.apply_F_cache_reset()
+                    self._mask_y, self._mask_x = c_mask[j][:, :self.nz, None], c_mask[j][:, None, self.nz:]
+                    self._apply_F_cache = {}
                     x = [c_prb[j], c_proj, c_pos[j], c_tp[j]]
                     y = self.apply_F_from(x, 1)
                     out[:] += self.F0(y, c_data[j])
@@ -1910,10 +1269,10 @@ class Rec:
             return
         writer.write_checkpoint(
             vars, i, self.norm_const, pos_init=self.pos_init,
-            shrink=self._tp_to_shrink_local(vars['tp']),
-            shrink_init=self._tp_to_shrink_local(self.tp_init),
-            shrink_gt=getattr(self, 'shrink_gt', None))
-        self._log_shrink_stats(vars['tp'], i)
+            shrink=shrink.evaluate(vars['tp'], self.t_local).get().transpose(1, 0, 2),
+            shrink_init=shrink.evaluate(self.tp_init, self.t_local).get().transpose(1, 0, 2))
+        if self.rank == 0:
+            logger.warning(f"iter={i}: shrink A*t+B  {shrink.describe(vars['tp'])}")
 
     def check_approximation(self, vars, etas, top, bottom, alpha, i, writer=None):
         """Compare the real functional along the descent direction with the
@@ -1978,28 +1337,10 @@ class Rec:
         plt.close(fig)
         logger.info(f"check_approximation plot → {png_path}")
 
-    def _is_error_iter(self, i):
-        """True on the iterations error_debug logs.  _iterate asks this before
-        apply_step so the convergence norms are only computed when they will
-        actually be written."""
-        return self.error_step != -1 and i % self.error_step == 0
-
-    def _record_dobj(self, res):
-        """Turn apply_step's local (norm2 of the step, norm2 of obj) into the
-        numbers logged.
-
-        obj is z-distributed, so both sums are partial and need one allreduce.
-        Inside BH obj carries a 1/norm_const (precalc divides, postcalc
-        multiplies back), so the absolute number is scaled back to physical
-        object units; the relative one is scale-free either way."""
-        d2, o2 = self.allreduce_scalars(*res)
-        self.dobj2 = float(self.norm_const) ** 2 * d2
-        self.dobj_rel = float(np.sqrt(d2 / o2)) if o2 > 0 else float('nan')
-
     def error_debug(self, vars, i):
         """Error logging and CSV checkpoint export. i=-1 is the initial-state call from
         BH (before the loop) and is always logged regardless of error_step."""
-        if i != -1 and not self._is_error_iter(i):
+        if i != -1 and (self.error_step == -1 or i % self.error_step):
             return
 
         t_min = time.time()
@@ -2009,17 +1350,11 @@ class Rec:
         if self.rank==0:
             if i==-1:
                 logger.warning(f"Initial {err=:1.5e} ")
-                # No step has been taken yet, so there is no ||obj^{n+1}-obj^n||.
-                self.table.loc[len(self.table)] = [i, err, 0, np.nan, np.nan]
+                self.table.loc[len(self.table)] = [i, err, 0]
             else:
                 ittime = time.time()-self.time_start
-                # Set by _record_dobj from the update pass just before this
-                # call; nan when error_debug was reached some other way.
-                dobj2 = getattr(self, 'dobj2', np.nan)
-                dobj_rel = getattr(self, 'dobj_rel', np.nan)
-                logger.warning(f"iter={i}: {ittime:.4f}sec (-min={ittime - min_time:.4f}sec) {err=:1.5e} |dobj|^2={dobj2:1.5e} rel={dobj_rel:1.3e}")
-                self.table.loc[len(self.table)] = [i, err, ittime, dobj2, dobj_rel]
-            self.dobj2 = self.dobj_rel = np.nan
+                logger.warning(f"iter={i}: {ittime:.4f}sec (-min={ittime - min_time:.4f}sec) {err=:1.5e}")
+                self.table.loc[len(self.table)] = [i, err, ittime]
             self.time_start = time.time()
             if hasattr(self, 'path_out'):
                 name = f"{self.path_out}/conv.csv"
@@ -2042,16 +1377,13 @@ class Rec:
         amplitude, and was called gen_sqrt_data, while the misfit was on
         amplitudes.)"""
 
-        self._ensure_tp(vars)
-        self.eff_demag[:] = self._eff_demag_from_tp(vars['tp'])
-        self._log_shrink_stats(vars['tp'], -1)
+        self.setup_shrink(vars)
         vars["obj"] /= self.norm_const
         self.fwd_tomo(vars["obj"], out=self.proj_tmp)
         self.redist(self.proj_tmp, vars['proj'])
 
-        for k0, k1 in self._dist_groups():
+        for k0, k1 in self.dist_groups:
             nd = k1 - k0
-            self._assert_dist_group(nd)
 
             @self.gpu_batch(axis_out=0, axis_inp=0, nout=nd)
             def _gen_data_dists(self, *a):
@@ -2065,12 +1397,12 @@ class Rec:
                 self._t_chunk = c_t
                 for j in range(nd):
                     self._dist_idx = k0 + j
-                    self.apply_F_cache_reset()
+                    self._apply_F_cache = {}
                     x = [c_prb[j], c_proj, c_pos[j], c_tp[j]]
                     y = self.apply_F_from(x, 1)
                     # K|y|^2, not |y|^2: synthetic data has to carry the same
                     # blur the model applies, or every test against it is vacuous
-                    o[j][:] = self._blur(reprod(y, y))
+                    o[j][:] = _psf_blur(reprod(y, y), self.psf_w)
 
             ks = range(k0, k1)
             _gen_data_dists(self,

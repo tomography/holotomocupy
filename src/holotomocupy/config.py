@@ -113,6 +113,17 @@ def _parse_model(cfg):
     return model
 
 
+def _tomo(cfg, args, config_file):
+    """Radon operator, 'init' (default) or 'dr1' (two rays half a detector pixel
+    apart).  dr1 fixes the detector pitch at 1.5: the projection plane is
+    1.5*nobj wide, the object's x/y voxel 1.5 z voxels."""
+    args.tomo_method = cfg.str("tomo_method", fallback="init")
+    if args.tomo_method not in ("init", "dr1"):
+        raise SystemExit(f"tomo_method in {config_file} must be 'init' or 'dr1', "
+                         f"got {args.tomo_method!r}")
+    args.tomo_upsample = 1.5 if args.tomo_method == "dr1" else 1.0
+
+
 def parse_args(config_file):
     """Config for the main reconstruction (step6.py)."""
     cfg = _load(config_file)
@@ -132,6 +143,7 @@ def parse_args(config_file):
     args.n           = cfg.int("n")
     args.nzobj       = cfg.int("nzobj")
     args.nobj        = cfg.int("nobj")
+    _tomo(cfg, args, config_file)
     args.ndist       = cfg.int("ndist")
     args.paganin     = cfg.int("paganin")
     args.mask        = cfg.float("mask")
@@ -148,25 +160,19 @@ def parse_args(config_file):
     args.rho = cfg.list("rho", float)
     # Optional rho tuning: False (default) -> args.rho used as-is; True ->
     # BH first coordinate-searches rho[prb, pos] around args.rho with short
-    # trials of rho_estimate_niter iterations. See Rec.estimate_rho_coord.
+    # trials of rho_estimate_niter iterations. See rho_search.
     args.estimate_rho       = cfg.bool("estimate_rho",       fallback=False)
     args.rho_estimate_niter = cfg.int ("rho_estimate_niter", fallback=16)
-    # -1 (default) keeps estimate_rho_coord's trials silent; N > 0 logs the
+    # -1 (default) keeps rho_search's trials silent; N > 0 logs the
     # error every N iterations inside each trial.
     args.rho_trial_error_step = cfg.int("rho_trial_error_step", fallback=-1)
 
     # Detector pixels that map back outside the object grid carry only the
-    # shift kernel's boundary condition, so Rec._build_data_mask drops them.
+    # shift kernel's boundary condition, so Rec.setup_mask drops them.
     # The margin is slack on top of the worst-case position shift, in det px.
     args.mask_oob        = cfg.bool ("mask_oob",        fallback=True)
     args.mask_oob_margin = cfg.float("mask_oob_margin", fallback=2.0)
 
-    # Derive the CG beta/alpha from one Hessian sweep instead of three
-    # (see the fused_hessian note on Rec). check_fused_hessian re-measures
-    # every form the classic path would have measured and logs the relative
-    # disagreement — 4 extra sweeps per iteration, for verification only.
-    args.fused_hessian       = cfg.bool("fused_hessian",       fallback=True)
-    args.check_fused_hessian = cfg.bool("check_fused_hessian", fallback=False)
     # Plot the real functional against the quadratic model that picked alpha
     # (Rec.check_approximation), every checkpoint_step iterations.  Not named
     # check_approximation: args are copied onto Rec and would shadow it.
@@ -176,14 +182,10 @@ def parse_args(config_file):
     args.nchunk = cfg.int("nchunk")
     # How many distances share one upload of a theta chunk of proj inside
     # the cascade kernels. 0 = all of them (the default), 1 = the old
-    # outer-distance loop. See Rec._resolve_ndistchunk.
+    # outer-distance loop. See Rec.__init__.
     args.ndistchunk      = cfg.int("ndistchunk", fallback=0)
     args.checkpoint_step = cfg.int("checkpoint_step")
     args.error_step      = cfg.int("error_step")
-    # Internal instrumentation (cache hit/miss counters and the like).
-    # -1 = never, the default: these numbers only matter when tuning the
-    # solver, not when running it.
-    args.debug_step = cfg.int("debug_step", fallback=-1)
     args.start_iter = cfg.int("start_iter")
     # Hold positions at what read_pos set (step 7's drift, folded into
     # cshifts_final by steps15 step 3, included) for the first pos_start_iter
@@ -199,16 +201,6 @@ def parse_args(config_file):
     # no longer reads that file, but step7.py shares this parser and needs the
     # unit to write it; steps15 reads the same key to fold it back in.
     args.correct3d_bin = cfg.int("correct3d_bin", fallback=1)
-
-    # tomo_upsample is RETIRED: the object grid and the projection plane share
-    # one pitch.  A config that still asks for 2 means a different object grid
-    # and a different answer, so stop rather than silently reconstruct the
-    # wrong thing; 1 was always a no-op and only needs deleting.
-    if cfg.float("tomo_upsample", fallback=1.0) != 1.0:
-        raise SystemExit(
-            f"tomo_upsample in {config_file} is retired: the object grid and "
-            f"the projection plane share one pitch now. Set nobj to the "
-            f"projection width and delete the key.")
 
     # correct3d_extra is RETIRED here -- steps15 step 3 folds step 7's drift
     # into cshifts_final.  Stop rather than ignore it: an unknown key is
@@ -316,13 +308,16 @@ def parse_args_step0_nx(config_file):
     args.rho             = cfg.list("rho", float)
     # As in parse_args: True coordinate-searches rho[prb] then rho[pos] with
     # short trials.  rho[proj] is the reference scale and is left alone, as
-    # rho[obj] is in the 3-D search.  See RecNFP.estimate_rho_coord.
+    # rho[obj] is in the 3-D search.  See rho_search.
     args.estimate_rho       = cfg.bool("estimate_rho",       fallback=False)
     args.rho_estimate_niter = cfg.int ("rho_estimate_niter", fallback=16)
     # -1 (default) keeps the trials silent; N > 0 logs the error every N
     # iterations inside each trial, the only way to tell a slow descent from a
     # first-step blow-up.
     args.rho_trial_error_step = cfg.int("rho_trial_error_step", fallback=-1)
+    args.inspect_data    = cfg.bool ("inspect_data",    fallback=True)
+    args.data_outlier_k  = cfg.float("data_outlier_k",  fallback=5.0)
+    args.data_pixel_k    = cfg.float("data_pixel_k",    fallback=8.0)
     args.log_level       = cfg.str("log_level", fallback="INFO")
 
     # Detector PSF: one Gaussian on the detector intensity, sigma in detector
@@ -355,6 +350,8 @@ def parse_args_steps15(config_file):
     args.path_out = cfg.opt_str("path_out")
 
     args.start_step            = cfg.int  ("start_step",            fallback=1)
+    # exit after this step (2|3|4); 99 = run to the end
+    args.stop_step             = cfg.int  ("stop_step",             fallback=99)
     args.start_level_rec       = cfg.int  ("start_level_rec",       fallback=0)
     args.rotation_center_shift = cfg.float("rotation_center_shift", fallback=0.0)
     args.nlevels   = cfg.int  ("nlevels",   fallback=4)
@@ -390,10 +387,17 @@ def parse_args_steps15(config_file):
                                   cfg.list("correct3d_extra_files", fallback="")]
     args.correct3d_bin = cfg.int("correct3d_bin", fallback=1)
 
+    # Binning of the detector grid rhapp.mat was measured on -- Peter's
+    # bin_factor.  0 (the default) auto-detects it from the pixel size.
+    args.rhapp_bin = cfg.int("rhapp_bin", fallback=0)
+
     _n             = cfg.int  ("n",    fallback=0)
     _nobj          = cfg.int  ("nobj", fallback=0)
     args.n         = _n    if _n    > 0 else None
     args.nobj      = _nobj if _nobj > 0 else None
+    # Step 5's FBP grid, so the init volume lands on the same grid step 6 will
+    # reconstruct on; the defaults are the historical unit-pitch behaviour.
+    _tomo(cfg, args, config_file)
     args.log_level = cfg.str  ("log_level", fallback="INFO")
 
     # --- synthetic mosaic (tests/mosaic_brain/steps15.py) ------------------

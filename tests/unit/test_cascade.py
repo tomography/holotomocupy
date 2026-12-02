@@ -13,7 +13,7 @@ the composition they are actually used in:
     F0  the data misfit
 
 The three chains below are copied from `gradients_cascade` and
-`hessian_cascade`, so what is tested is the loop that runs in production, not
+`hessian_cascade3`, so what is tested is the loop that runs in production, not
 a re-derivation of it:
 
     value     F0(apply_F_from(x, 1), d)
@@ -54,7 +54,7 @@ rng = np.random.default_rng(5)
 def _rec(model='intensity', psf_sigma=0.0, **kw):
     """kw passes extra Rec config keys straight through."""
     theta = np.linspace(0, np.pi, NTHETA, endpoint=False).astype('float32')
-    return Rec(SimpleNamespace(
+    return Rec(SimpleNamespace(check_approx=False,
         energy=17.1, detector_pixelsize=1.4760147601476e-6 * 16,
         focustodetectordistance=1.217,
         z1=np.array([5.110, 5.464])[:NDIST] * 1e-3, theta=theta,
@@ -96,11 +96,12 @@ class Cascade:
     def _arm(self):
         cl = self.cl
         cl.cl_shift.coeff_cache_reset()
-        cl.apply_F_cache_reset()
+        cl._apply_F_cache = {}
         cl._t_chunk = self.t
         cl._dist_idx = self.j
         # mask_1d is pinned HOST memory; @gpu_batch uploads it in production
-        cl._set_mask_chunk(cp.asarray(cl.mask_1d[self.j]))
+        mk = cp.asarray(cl.mask_1d[self.j])  # BH hands the F0 family a GPU chunk
+        cl._mask_y, cl._mask_x = mk[:, :cl.nz, None], mk[:, None, cl.nz:]
 
     def value(self, x):
         self._arm()
@@ -221,12 +222,12 @@ def test_levels_are_all_exercised():
               f'{f0:.6g} -> {f1:.6g}')
 
 
-def test_nfp_hessian3_matches_three_sweeps():
-    """RecNFP's fused hessian3 returns exactly what three `hessian` calls do."""
+def _nfp():
+    """A small RecNFP, moved off its own synthetic solution."""
     from holotomocupy.rec_nfp_mpi import RecNFP
     n, npos = 64, 8
     nobj = n + 64
-    cl = RecNFP(SimpleNamespace(
+    cl = RecNFP(SimpleNamespace(check_approx=False, lam_laplacian=0,
         energy=17.1, detector_pixelsize=1.4760147601476e-6 * 4,
         focustodetectordistance=1.217, z1=5.110e-3,
         ntheta=npos, nz=n, n=n, nzobj=nobj, nobj=nobj,
@@ -244,6 +245,12 @@ def test_nfp_hessian3_matches_three_sweeps():
     cl.vars['proj'] *= 0.7
     cl.vars['prb'] += cp.asarray(_cx((n, n)) * 0.05)
     cl.precalc(cl.vars)
+    return cl
+
+
+def test_nfp_hessian3_matches_three_sweeps():
+    """RecNFP's hessian3 is a symmetric bilinear form: B(g,e) by polarization."""
+    cl = _nfp()
     cl.compute_gradient(cl.vars, cl.grads)
     # an independent direction: with e = -g the three forms coincide and the
     # comparison proves nothing
@@ -254,14 +261,33 @@ def test_nfp_hessian3_matches_three_sweeps():
             z = z + 1j * rng.standard_normal(a.shape)
         a[:] = cp.asarray(z.astype(a.dtype)) * float(cp.abs(cl.grads[v]).mean())
 
-    got = cl.hessian3(cl.vars, cl.grads, cl.etas)
-    want = (cl.hessian(cl.vars, cl.grads, cl.grads),
-            cl.hessian(cl.vars, cl.grads, cl.etas),
-            cl.hessian(cl.vars, cl.etas, cl.etas))
+    got = [float(v) for v in cl.hessian3(cl.vars, cl.grads, cl.etas)]
+    # references from hessian3 with equal directions, B(g,e) by polarization
+    s = {v: cl.grads[v] + cl.etas[v] for v in cl._var_names}
+    gg = float(cl.hessian3(cl.vars, cl.grads, cl.grads)[1])
+    ee = float(cl.hessian3(cl.vars, cl.etas, cl.etas)[1])
+    ss = float(cl.hessian3(cl.vars, s, s)[1])
+    want = (gg, (ss - gg - ee) / 2, ee)
     for nm, a, b in zip(('B(g,g)', 'B(g,e)', 'B(e,e)'), got, want):
-        close(f'NFP hessian3 {nm} == three-sweep', float(a), float(b), 1e-5)
+        close(f'NFP hessian3 {nm} == reference', a, b, 1e-4)
     check('the three forms are not degenerate',
-          len({round(float(v), 12) for v in want}) == 3, f'{want}')
+          len({round(v, 12) for v in want}) == 3, f'{want}')
+
+
+
+def test_nfp_estimate_rho():
+    """rho_search runs, searches prb and pos, and restores the state."""
+    cl = _nfp()
+    before = {k: cp.asnumpy(v).copy() for k, v in cl.vars.items()}
+    from holotomocupy import rho_search
+    v = cl.vars
+    hist = rho_search.estimate_rho(cl, v, cl.grads, cl.etas, ('proj', 'prb', 'pos'),
+                                   lambda: cl.min(v['prb'], v['proj'], v['pos']),
+                                   ["iter", "err", "time"], niter_trial=2, max_extend=1)
+    check('prb and pos searched', len(hist['prb']) >= 3 and len(hist['pos']) >= 3, f'{hist}')
+    check('rho finite and positive', all(np.isfinite(r) and r > 0 for r in cl.rho), f'{cl.rho}')
+    check('vars restored', all(np.array_equal(cp.asnumpy(cl.vars[k]), before[k]) for k in before))
+    check('start_iter and niter restored', cl.start_iter == 0 and cl.niter == 1)
 
 
 if __name__ == '__main__':

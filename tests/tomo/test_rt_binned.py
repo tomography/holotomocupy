@@ -130,6 +130,39 @@ def adjoint_sweep(nz=3, ntheta=97):
         f.startswith('adjoint n=') for f in FAILED))
 
 
+def pitch_sweep(nz=3, ntheta=97):
+    """<R u, d> == <u, RT d> off the unit pitch, for both methods.
+
+    dr1 runs at nd = 1.5n, where a crop offset or a pre/post array of the
+    wrong length would show.
+    """
+    print(f"\n0b. adjoint identity vs pitch: nz={nz} ntheta={ntheta}")
+    print(f"  {'method':>6} {'n':>6} {'nd':>6} {'pitch':>5} {'E':>3} "
+          f"{'nfreq':>6} | {'err':>10}")
+    for n in (64, 252):
+        for method in ('init', 'dr1'):
+            theta = np.linspace(0, np.pi, ntheta,
+                                endpoint=False).astype('float32')
+            cl = Tomo(n, nz, theta, mask_r=0.9, method=method)
+            nd = cl.nd
+            u = rand_obj(nz, n, 0)
+            d = rand_sino(ntheta, nz, nd, 1)
+            lhs = complex(cp.sum(cl.R(u) * cp.conj(d)))
+            rhs = complex(cp.sum(u * cp.conj(cl.RT(d))))
+            err = abs(lhs - rhs) / abs(lhs)
+            ok = err < 1e-5
+            if not ok:
+                FAILED.append(f"adjoint {method} n={n} nd={nd}")
+            print(f"  {method:>6} {n:6d} {nd:6d} {nd / n:5.2f} {cl.E:3d} "
+                  f"{cl.nfreq:6d} | {err:10.2e}"
+                  f"   {'' if ok else '  <-- FAIL'}")
+            del cl, u, d
+            cp.get_default_memory_pool().free_all_blocks()
+    check("adjoint identity at every pitch", not any(
+        f.startswith('adjoint init') or f.startswith('adjoint dr1')
+        for f in FAILED))
+
+
 def cg_convergence(n, nz, ntheta, niter):
     """CG on a sharp phantom has to actually converge, and to the phantom.
 
@@ -199,7 +232,7 @@ def timing(sizes, reps):
             (z['nsub'], nz), (256,),
             (cl._buf_fde, cl._buf_sino, cl.theta, z['samples'], z['tile'],
              z['beg'], z['end'], z['atomic'], m, mua, n, ntheta, nz,
-             z['b'], z['ntx']), shared_mem=z['shmem'])
+             z['b'], z['ntx'], *cl._kpars), shared_mem=z['shmem'])
         fn()
         cp.cuda.Device().synchronize()
         ts = []
@@ -230,6 +263,7 @@ def main():
           f"{dev.mem_info[1] / 2**30:.0f} GB, tile {TILE}")
 
     adjoint_sweep()
+    pitch_sweep()
     correctness(64,  4, 32,  "1. small")
     correctness(256, 4, 400, "2. a production-sized grid")
     # Partial last tile: 252 leaves a 56-wide stub at tile 64; 100 would leave

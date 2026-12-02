@@ -10,7 +10,7 @@ falls outside the grid as soon as nobj < n*max(eff_demag) -- and the sample
 sliding by -r moves that footprint further off the grid on one side. Shrinkage
 is fitted per axis, so eff_demag is [ndist, ntheta, 2] with (y, x) differing
 slightly and the y and x bounds computed independently.
-Rec._build_data_mask gives the unsupported pixels zero weight in the data fit;
+Rec.setup_mask gives the unsupported pixels zero weight in the data fit;
 the F0 family then carries that weight through F0, dF0, d2F_dF0 and gF0.
 
 F0 is the INTENSITY misfit 1/N sum W (K|x|^2 - d)^2 with W = my*mx, so the mask
@@ -131,8 +131,8 @@ def check_kernels():
 
 
 class _Stub:
-    """Enough of Rec for _build_data_mask to run unmodified."""
-    _build_data_mask = Rec._build_data_mask
+    """Enough of Rec for setup_mask to run unmodified."""
+    setup_mask = Rec.setup_mask
 
     def __init__(self, n, nz, nobj, nzobj, ed, pos, margin, comm):
         self.n, self.nz, self.nobj, self.nzobj = n, nz, nobj, nzobj
@@ -192,7 +192,7 @@ def check_geometry(comm):
                       (int(np.ceil(N / nm[1:-1].min() / 64) * 64), "nobj == auto-computed")):
         for margin in (0.0, 2.0):
             st = _Stub(N, N, nobj, nobj, ed_all[:, lo:hi], pos_all[:, lo:hi], margin, comm)
-            st._build_data_mask({'pos': pos_all[:, lo:hi].astype('float32')})
+            st.setup_mask({'pos': pos_all[:, lo:hi].astype('float32')})
             built = st.dense()
             ref   = exact_mask(N, N, nobj, nobj, ed_all[:, lo:hi], pos_all[:, lo:hi])
             wrong = int((built & ~ref).sum())
@@ -219,7 +219,7 @@ def check_geometry(comm):
     # the per-angle box must beat one shared centred rectangle on the
     # large-displacement plane -- that is the entire point of the change
     st = _Stub(N, N, N, N, ed_all[:, lo:hi], pos_all[:, lo:hi], 2.0, comm)
-    st._build_data_mask({'pos': pos_all[:, lo:hi].astype('float32')})
+    st.setup_mask({'pos': pos_all[:, lo:hi].astype('float32')})
     loc = float(st.dense()[-1].mean()) * st.local_ntheta
     tot = comm.allreduce(loc, op=MPI.SUM) / T
     r = np.abs(pos_all[-1]).max(axis=0)
@@ -237,9 +237,9 @@ def check_mpi_invariance(comm):
     hi = T * (comm.rank + 1) // comm.size
 
     ser = _Stub(N, N, N, N, ed_all, pos_all, 2.0, MPI.COMM_SELF)
-    ser._build_data_mask({'pos': pos_all.astype('float32')})
+    ser.setup_mask({'pos': pos_all.astype('float32')})
     par = _Stub(N, N, N, N, ed_all[:, lo:hi], pos_all[:, lo:hi], 2.0, comm)
-    par._build_data_mask({'pos': pos_all[:, lo:hi].astype('float32')})
+    par.setup_mask({'pos': pos_all[:, lo:hi].astype('float32')})
 
     assert np.array_equal(ser.mask_box[:, lo:hi], par.mask_box), \
         f"rank {comm.rank}: boxes differ from the serial build"

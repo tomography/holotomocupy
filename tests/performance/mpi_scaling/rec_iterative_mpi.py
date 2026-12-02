@@ -50,9 +50,6 @@ logger.info("Read data")
 reader.read_data(out=cl.data)
 reader.read_ref(out=cl.ref)
 reader.read_shrink(out=cl.shrink_nd)
-# Fit shrink(t) = A*t + B per (distance, axis) -- this is the starting
-# point of the shrinkage variable, refined further when rho[3] > 0.
-cl.init_tp_from_shrink()
 
 logger.info("Read initial variables")
 ckpt = find_latest_checkpoint(args.path_out, args.start_iter)

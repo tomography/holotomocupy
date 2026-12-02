@@ -9,13 +9,11 @@ the MPI ones need `mpirun -np N`.
 |---|---|---|---|
 | **`unit`** | **start here** — imports, GPU, MPI, parallel HDF5, every operator's adjoint, gradients and Hessians of both shift operators and the cascade by Taylor test | GPU, MPI | ~1 min |
 | `adjoint` | dot-product (adjoint) test for `dF1*` in `grad(F0 o F1)` | GPU | s |
-| `data_mask` | the out-of-grid detector mask, `Rec._build_data_mask` | GPU, MPI 1 | s |
+| `data_mask` | the out-of-grid detector mask, `Rec.setup_mask` | GPU, MPI 1 | s |
 | `disp_study` | dose/displacement study: how `ndist`, amplitude and probe size trade off | GPU | long |
 | `find_shifts_extra` | entropy autofocus for the per-angle drift — the engine behind `step7.py` | GPU | ~25 s |
 | `model` | amplitude vs intensity misfit on synthetic data: speed and result | GPU | min |
-| `mosaic` | mosaic (multi-tile) data generation and reconstruction, notebooks | GPU | min |
 | `mosaic_brain` | the synthetic mosaic brain: 5 tiles x 4 distances, full step0/steps15/step6 chain | GPU, MPI | long |
-| `mpi_functions` | `MPIClass.redist` correctness and timing | MPI | s |
 | `nfp` | near-field ptychography: the intensity+PSF misfit and its derivatives | GPU | min |
 | `performance` | shift/chunking benchmarks (`bench_shift.py`, `bench_chunking.py`), BH timing and memory logs, and `mpi_scaling/` | GPU, MPI | long |
 | `prbfit` | `PrbfitTerm` follows F0's `model` knob and is K-blurred | GPU | s |

@@ -110,7 +110,7 @@ def cpu_blur(a, sigma):
 # The two models as float64 pointwise rules, written straight off the table in
 # rec_mpi's F0 comment.  g is the per-pixel misfit, gp is g'/2 (what goes inside
 # the outer K to make p) and gc is g''/2 (the weight between the two Hessian
-# convolutions).  A floor matching Rec._AMP_FLOOR, so the reference is the same
+# convolutions).  A floor matching Rec's 1e-3 amplitude floor, so the reference is the same
 # function the GPU evaluates and not a subtly different one.
 AMP_FLOOR = 1e-3
 
