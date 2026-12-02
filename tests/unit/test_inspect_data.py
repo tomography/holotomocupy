@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""RecNFP.report_data flags each injected defect and nothing else."""
+"""data_check.report_data flags each injected defect and nothing else."""
 import os
 import sys
 
@@ -13,6 +13,7 @@ from harness import check, run                                    # noqa: E402
 
 from mpi4py import MPI                                            # noqa: E402
 from holotomocupy.rec_nfp_mpi import RecNFP                       # noqa: E402
+from holotomocupy.data_check import report_data                   # noqa: E402
 
 N, NPOS = 64, 16
 NOBJ = N + 64
@@ -51,7 +52,7 @@ def _frame(g):
 
 
 def _inspect():
-    return comm.bcast(cl.report_data(), root=0)
+    return comm.bcast(report_data(cl.data, comm), root=0)
 
 
 def _reset():

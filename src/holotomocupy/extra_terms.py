@@ -6,6 +6,7 @@ from mpi4py import MPI
 
 from .utils import lap, redot, reprod, timer, make_pinned
 from .psf import psf_blur
+from .solver_core import AMP_FLOOR
 
 
 def biharm(pad_chunk):
@@ -201,7 +202,7 @@ class PrbfitTerm:
     squared here, at use, because every producer makes an amplitude.
     Allocated unconditionally so external code can seed it either way."""
 
-    _AMP_FLOOR = np.float32(1e-3)   # same floor as Rec's amplitude derivatives
+    _AMP_FLOOR = AMP_FLOOR          # the one floor, solver_core.AMP_FLOOR
 
     def __init__(self, lam, prb_size, ndist, nz, n, cl_prop, psf_w=None,
                  model='intensity'):
@@ -217,7 +218,7 @@ class PrbfitTerm:
     def _blur(self, x):
         """K x.  Identity when no PSF is configured; K^T = K, so one call serves
         both directions, exactly as in Rec._blur."""
-        return x if self.psf_w is None else psf_blur(x, self.psf_w)
+        return psf_blur(x, self.psf_w)
 
     def _J(self, u):
         """J = K|u|², the blurred model intensity both models are built on."""

@@ -2,9 +2,11 @@
 the projection plane, one box per (distance, angle).  Stored as two 1-D factors
 (mask_1d) plus the box they came from (mask_box), never as a dense array."""
 import numpy as np
+import cupy as cp
 from mpi4py import MPI
 
 from .logger_config import logger
+from .utils import make_pinned
 
 
 def build(ed, pos, n, nz, ndobj, nzobj, margin):
@@ -72,3 +74,31 @@ def report(mask_1d, mask_box, ed, pos, n, nz, ndobj, nzobj, margin, comm):
                        f"only a larger object grid can use the dropped pixels")
     if empty:
         logger.warning(f"data mask: {empty} (dist, angle, axis) boxes are EMPTY")
+
+
+def alloc(ndist, ntheta, nz, n):
+    """All-ones mask_1d (pinned) and the matching full keep boxes: a solver that
+    never calls setup is simply unmasked."""
+    mask_1d = make_pinned([ndist, ntheta, nz + n], dtype='float32')
+    mask_1d[:] = 1
+    mask_box = np.empty((ndist, ntheta, 4), dtype='int32')
+    mask_box[..., 0], mask_box[..., 1] = 0, nz
+    mask_box[..., 2], mask_box[..., 3] = 0, n
+    return mask_1d, mask_box
+
+
+def setup(rec, ed, pos, ndobj):
+    """Fill rec.mask_1d / rec.mask_box from the initial positions pos and the
+    effective demagnification ed, both [ndist, ntheta, 2] (y, x);
+    rec.mask_oob_margin covers the drift, rec.mask_oob=False disables it."""
+    if not getattr(rec, 'mask_oob', True):
+        rec.mask_1d[:] = 1
+        rec.mask_box[..., 0], rec.mask_box[..., 1] = 0, rec.nz
+        rec.mask_box[..., 2], rec.mask_box[..., 3] = 0, rec.n
+        if rec.rank == 0:
+            logger.warning("data mask: disabled (mask_oob=False)")
+        return
+    margin = float(getattr(rec, 'mask_oob_margin', 2.0))
+    geo = (ed, np.asarray(cp.asnumpy(pos)), rec.n, rec.nz, ndobj, rec.nzobj, margin)
+    rec.mask_1d[:], rec.mask_box[:] = build(*geo)
+    report(rec.mask_1d, rec.mask_box, *geo, rec.cl_mpi.comm)

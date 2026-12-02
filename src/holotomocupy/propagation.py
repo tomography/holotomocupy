@@ -40,7 +40,7 @@ class Propagation:
 
         # cuFFTDx handle (optional — falls back to cuPy if unavailable).
         # JIT compilation is expected to have been done already by rank 0 via
-        # cufftdx_precompile() in rec_mpi.py before this constructor is called.
+        # cufftdx_precompile() in rec_mpi.py / rec_nfp_mpi.py before this constructor is called.
         self._use_cufftdx = cufftdx_available()
         if self._use_cufftdx:
             try:

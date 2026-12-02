@@ -87,12 +87,6 @@ def _load(config_file, interpolation=configparser.BasicInterpolation()):
     return _Cfg(parser["DEFAULT"], config_file, here)
 
 
-def get_list(c, key, cast=str, sep=","):
-    """Back-compatible helper for callers holding a raw configparser section."""
-    s = c.get(key, fallback="")
-    return [cast(x.strip()) for x in s.split(sep) if x.strip()]
-
-
 _MODELS = ('intensity', 'amplitude')
 
 
@@ -252,6 +246,39 @@ def parse_args(config_file):
     return args
 
 
+def _nfp_knobs(cfg, args, checkpoint_step):
+    """The knobs both step0 parsers (ESRF scan and NXtomo) share."""
+    args.n               = cfg.int("n",               fallback=2048)
+    args.niter           = cfg.int("niter",           fallback=129)
+    args.nchunk          = cfg.int("nchunk",          fallback=4)
+    args.checkpoint_step = cfg.int("checkpoint_step", fallback=checkpoint_step)
+    args.error_step      = cfg.int("error_step",      fallback=32)
+    args.rho             = cfg.list("rho", float)
+    args.log_level       = cfg.str("log_level", fallback="INFO")
+    # True coordinate-searches rho[prb] then rho[pos] with short trials;
+    # rho[proj] is the reference scale.  rho_trial_error_step: -1 keeps the
+    # trials silent, N > 0 logs the error every N iterations inside each.
+    args.estimate_rho         = cfg.bool("estimate_rho",         fallback=False)
+    args.rho_estimate_niter   = cfg.int ("rho_estimate_niter",   fallback=16)
+    args.rho_trial_error_step = cfg.int ("rho_trial_error_step", fallback=-1)
+    # Out-of-grid detector mask (data_mask): pixels whose shifted footprint
+    # leaves the object grid are dropped; the margin covers the drift.
+    args.mask_oob        = cfg.bool ("mask_oob",        fallback=True)
+    args.mask_oob_margin = cfg.float("mask_oob_margin", fallback=2.0)
+    # Data-quality report at the start of BH (data_check.report_data).
+    args.inspect_data   = cfg.bool ("inspect_data",   fallback=True)
+    args.data_outlier_k = cfg.float("data_outlier_k", fallback=5.0)
+    args.data_pixel_k   = cfg.float("data_pixel_k",   fallback=8.0)
+    # Detector PSF sigma in px of the grid the data is on (unbinned for NFP).
+    args.psf_sigma = cfg.float("psf_sigma", fallback=0.0)
+    # 'amplitude' (default) or 'intensity'; orthogonal to psf_sigma.
+    args.model = _parse_model(cfg)
+    # Photon energy in keV; unset takes it from the scan metadata.
+    args.energy = cfg.float("energy", fallback=None)
+    # 'fft' (default; periodic, so nobj must clear n + 2*max|pos|) or 'cubic'.
+    args.shift_type = cfg.str("shift_type", fallback="fft")
+
+
 def parse_args_step0(config_file):
     """Config for step0.py reading ESRF scan + metadata files."""
     cfg = _load(config_file, interpolation=None)
@@ -263,30 +290,7 @@ def parse_args_step0(config_file):
     args.meta_file   = os.path.join(path, cfg.str("meta_file"))
     args.h5_out      = os.path.join(args.path_out, cfg.str("h5_out"))
     args.dataset_ids = cfg.list("dataset_ids", int)
-    args.n               = cfg.int("n",               fallback=2048)
-    args.niter           = cfg.int("niter",           fallback=129)
-    args.nchunk          = cfg.int("nchunk",          fallback=4)
-    args.checkpoint_step = cfg.int("checkpoint_step", fallback=32)
-    args.error_step      = cfg.int("error_step",      fallback=32)
-    args.rho             = cfg.list("rho", float)
-    args.log_level       = cfg.str("log_level", fallback="INFO")
-
-    # Detector PSF: one Gaussian on the detector intensity, sigma in detector
-    # px of the grid the data is on -- unbinned for NFP, no bin factor.
-    args.psf_sigma = cfg.float("psf_sigma", fallback=0.0)   # detector px
-    # Data-misfit model, 'amplitude' (default) or 'intensity'; see _parse_model.
-    # Orthogonal to psf_sigma -- both models blur the model intensity with K.
-    args.model = _parse_model(cfg)
-    # Photon energy in keV.  Optional: unset (default) means take it from the
-    # scan metadata, which is what every step0.py did before this knob.  Set it
-    # to override -- the recorded value is the monochromator setpoint and is
-    # worth sweeping when the probe comes out with the wrong fringe spacing.
-    args.energy = cfg.float("energy", fallback=None)
-    # Shift interpolation: 'fft' (Fourier shift theorem, the default -- the
-    # B-spline stencil error biases the position gradient) or 'cubic'.  'fft'
-    # is PERIODIC, so the object grid must clear n + 2*max|pos|, which
-    # step0.py's nobj already rounds up to a multiple of 32.
-    args.shift_type = cfg.str("shift_type", fallback="fft")
+    _nfp_knobs(cfg, args, checkpoint_step=32)
 
     return args
 
@@ -300,42 +304,7 @@ def parse_args_step0_nx(config_file):
     args.path_out = cfg.path("path_out")
     args.nx_file  = os.path.join(path, cfg.str("nx_file"))
     args.h5_out   = os.path.join(args.path_out, cfg.str("h5_out"))
-    args.n               = cfg.int("n",               fallback=2048)
-    args.niter           = cfg.int("niter",           fallback=129)
-    args.nchunk          = cfg.int("nchunk",          fallback=4)
-    args.checkpoint_step = cfg.int("checkpoint_step", fallback=-1)
-    args.error_step      = cfg.int("error_step",      fallback=32)
-    args.rho             = cfg.list("rho", float)
-    # As in parse_args: True coordinate-searches rho[prb] then rho[pos] with
-    # short trials.  rho[proj] is the reference scale and is left alone, as
-    # rho[obj] is in the 3-D search.  See rho_search.
-    args.estimate_rho       = cfg.bool("estimate_rho",       fallback=False)
-    args.rho_estimate_niter = cfg.int ("rho_estimate_niter", fallback=16)
-    # -1 (default) keeps the trials silent; N > 0 logs the error every N
-    # iterations inside each trial, the only way to tell a slow descent from a
-    # first-step blow-up.
-    args.rho_trial_error_step = cfg.int("rho_trial_error_step", fallback=-1)
-    args.inspect_data    = cfg.bool ("inspect_data",    fallback=True)
-    args.data_outlier_k  = cfg.float("data_outlier_k",  fallback=5.0)
-    args.data_pixel_k    = cfg.float("data_pixel_k",    fallback=8.0)
-    args.log_level       = cfg.str("log_level", fallback="INFO")
-
-    # Detector PSF: one Gaussian on the detector intensity, sigma in detector
-    # px of the grid the data is on -- unbinned for NFP, no bin factor.
-    args.psf_sigma = cfg.float("psf_sigma", fallback=0.0)   # detector px
-    # Data-misfit model, 'amplitude' (default) or 'intensity'; see _parse_model.
-    # Orthogonal to psf_sigma -- both models blur the model intensity with K.
-    args.model = _parse_model(cfg)
-    # Photon energy in keV.  Optional: unset (default) means take it from the
-    # scan metadata, which is what every step0.py did before this knob.  Set it
-    # to override -- the recorded value is the monochromator setpoint and is
-    # worth sweeping when the probe comes out with the wrong fringe spacing.
-    args.energy = cfg.float("energy", fallback=None)
-    # Shift interpolation: 'fft' (Fourier shift theorem, the default -- the
-    # B-spline stencil error biases the position gradient) or 'cubic'.  'fft'
-    # is PERIODIC, so the object grid must clear n + 2*max|pos|, which
-    # step0.py's nobj already rounds up to a multiple of 32.
-    args.shift_type = cfg.str("shift_type", fallback="fft")
+    _nfp_knobs(cfg, args, checkpoint_step=-1)
 
     return args
 

@@ -364,13 +364,6 @@ class Reader:
         outer-distance loop.
 
         The values are the measured INTENSITY, exactly as step 4 wrote them.
-        This used to return the amplitude — it took the sqrt here — because
-        Rec.F0 compared amplitudes; F0 is now an intensity misfit
-        (1/N sum m (K|psi|^2 - d)^2), so the sqrt would only be undone.
-        read_ref still returns an amplitude, but not because F1 is an amplitude
-        misfit -- F1 is an intensity one too now.  PrbfitTerm squares `ref` at
-        use, so the array stays an amplitude and every seeding path
-        (read_ref, gen_sqrt_ref, disp_study.gen_ref) is left alone.
         """
         nz, n = self.nz, self.n
         local_ntheta = self.end_theta - self.st_theta

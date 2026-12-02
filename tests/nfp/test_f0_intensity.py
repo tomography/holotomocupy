@@ -17,31 +17,22 @@ import numpy as np, cupy as cp
 from holotomocupy.rec_nfp_mpi import RecNFP
 from holotomocupy.rec_mpi import Rec
 from holotomocupy.psf import psf_taps
+from holotomocupy.solver_core import CascadeLevels
 from holotomocupy.utils import redot, reprod
 
 N, NZ, NX = 3, 32, 32
 
 def make(cls, sigma, masked):
-    Stub = type('Stub', (), {})      # fresh class per call: setattr below is
-    s = Stub()                       # class-level and would clobber a shared one
+    Stub = type('Stub', (CascadeLevels,), {})   # fresh class per call, like a solver
+    s = Stub()
     s.data_size = N * NZ * NX
     s.psf_sigma, s.psf_w = psf_taps(sigma)
     s.model = 'intensity'                # the misfit-model knob both classes read
+    s.nz = NZ
+    s._clear_mask()
     if masked:
         s._mask_y = cp.ones((N, NZ, 1), 'float32')
         s._mask_x = cp.ones((N, 1, NX), 'float32')
-    # rec_mpi's F0 group is now one self-contained function per model behind a
-    # dispatcher; RecNFP still carries the _pw/_cw/_F0_p helpers and the fused
-    # kernels, and the gF0 check below calls them by name.  Copy whatever the
-    # class actually has.
-    for m in ('_blur', 'F0', 'dF0', 'd2F_dF0',
-              'F0_int', 'dF0_int', 'd2F_dF0_int', 'gF0_int',
-              'F0_amp', 'dF0_amp', 'd2F_dF0_amp', 'gF0_amp',
-              '_AMP_FLOOR', '_pw', '_cw', '_F0_p',
-              '_F0_fused', '_F0_fused_amp', '_r_fused', '_r_fused_amp',
-              '_mask_fused', '_c_fused_amp', '_d2F_dF0_fused', '_gF0_fused'):
-        if hasattr(cls, m):
-            setattr(Stub, m, getattr(cls, m))
     return s
 
 rng = np.random.default_rng(0)
@@ -82,7 +73,7 @@ for sigma in (0.0, 0.8, 2.0):
     ok &= e1 < 1e-3 and e2 < 1e-3   # float32 finite differences
 
     # gF0's pointwise part: redot(4/N p x, v) must equal dF0
-    g = nfp._gF0_fused(x, nfp._F0_p(x, d), np.float32(4/nfp.data_size))
+    g = (np.float32(4/nfp.data_size) * nfp._F0_p(x, d)) * x
     eg = abs(float(redot(g, v)) - d1)/abs(d1)
     print(f"sigma={sigma:4.1f}  gF0.v vs dF0                      rel {eg:.2e}")
     ok &= eg < 1e-6

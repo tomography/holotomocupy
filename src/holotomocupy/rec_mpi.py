@@ -16,8 +16,9 @@ from .shift import Shift
 from .shift_fft import ShiftFFT
 from .chunking import Chunking
 from .extra_terms import LaplacianTerm, PrbfitTerm
-from .utils import make_pinned, mshow_approx, redot, reprod, timer, log_params
-from .psf import psf_taps as _psf_taps, psf_blur as _psf_blur
+from .utils import make_pinned, mshow_approx, reprod, timer, log_params, apply_args
+from .solver_core import CascadeLevels, BHBase, cg_beta, cg_alpha
+from .psf import psf_blur as _psf_blur
 from .mpi_functions import MPIClass
 from .logger_config import logger
 from .conv2d_cufftdx import precompile as cufftdx_precompile
@@ -26,12 +27,11 @@ np.set_printoptions(legacy="1.25")
 warnings.filterwarnings("ignore", message=".*peer.*")
 cupy.fft.config.get_plan_cache().set_size(0) # dont waste GPU memory
 
-class Rec:
+class Rec(CascadeLevels, BHBase):
     def __init__(self, args):
 
-        # copy args to elements of the class
-        for key, value in vars(args).items():
-            setattr(self, key, value)
+        apply_args(self, args, estimate_rho=False, rho_estimate_niter=16,
+                   pos_start_iter=0)   # pos_start_iter: see iterate
 
         if len(args.rho) != 4:
             raise ValueError(
@@ -118,19 +118,6 @@ class Rec:
         self.rho    = list(args.rho)
         self.rho_sq = {'obj': self.rho[0]**2, 'prb': self.rho[1]**2,
                        'pos': self.rho[2]**2, 'tp':  self.rho[3]**2}
-        if not hasattr(self, 'estimate_rho'):
-            self.estimate_rho = False
-        if not hasattr(self, 'rho_estimate_niter'):
-            self.rho_estimate_niter = 16
-        # Iteration at which positions start moving; see iterate.
-        if not hasattr(self, 'pos_start_iter'):
-            self.pos_start_iter = 0
-
-
-        # cuFFTDx JIT compile: rank 0 builds the .so, then all ranks proceed
-        if self.rank == 0:
-            cufftdx_precompile(2 * self.nz, 2 * self.n)
-        self.cl_mpi.comm.Barrier()
 
         # sizes for normalization
         self.data_size = self.ntheta * self.ndist * self.nz * self.n
@@ -148,6 +135,10 @@ class Rec:
             f"tomo operator: method={self.cl_tomo.method}, E={self.cl_tomo.E}, "
             f"nfreq={self.cl_tomo.nfreq}, nd={self.cl_tomo.nd}, "
             f"pitch={self.cl_tomo.nd / self.cl_tomo.n:g}")
+        # cuFFTDx JIT compile: rank 0 builds the .so, then all ranks proceed
+        if self.rank == 0:
+            cufftdx_precompile(2 * self.nz, 2 * self.n)
+        self.cl_mpi.comm.Barrier()
         self.cl_prop  = Propagation(self.n, self.nz, self.nchunk, self.ndist, wavelength, voxelsize, distance)
         shift_type = getattr(args, 'shift_type', 'cubic')
         self.shift_type = shift_type
@@ -162,30 +153,12 @@ class Rec:
                                              self.local_nzobj, self.nobj,
                                              self.cl_mpi, self.cl_chunking.gpu_batch,
                                              grad_pad=getattr(self, 'alloc_mode', 'full') != 'gen')
-        # Detector PSF: ONE Gaussian on the detector intensity (see the F0
-        # block), the same at every distance.  An absent key gives sigma = 0,
-        # psf_w is then None and F0 takes its original fast path.
         # MUST come before PrbfitTerm: the probe-fit term takes the same taps.
-        self.psf_sigma, self.psf_w = _psf_taps(getattr(args, 'psf_sigma', 0.0))
-        if self.psf_w is not None and self.rank == 0:
-            logger.info(
-                f"PSF: one Gaussian on the detector intensity, "
-                f"sigma={self.psf_sigma:g} binned det.px ({self.psf_w.size} "
-                f"taps), the same at every distance")
-
-        # Data-misfit model (see the F0 block).  An absent key gives
-        # 'intensity', so a caller that predates the knob is unaffected.
-        self.model = getattr(args, 'model', 'intensity')
-        if self.model not in ('intensity', 'amplitude'):
-            raise ValueError(f"model must be 'intensity' or 'amplitude', "
-                             f"got {self.model!r}")
-        if self.model != 'intensity' and self.rank == 0:
-            logger.info(
-                "misfit model: AMPLITUDE, 1/N sum W (sqrt(K|psi|^2) - sqrt(d))^2"
-                " -- err is ~4x smaller than under the intensity model and the"
-                " two are NOT comparable.  lam_laplacian should be ~4x smaller"
-                " here for the same relative weight; lam_prbfit should NOT be,"
-                " PrbfitTerm follows this knob and rescales with F0.")
+        self._init_misfit(args)
+        if self.model == 'amplitude' and self.rank == 0:
+            logger.info("lam_laplacian should be ~4x smaller here for the same "
+                        "relative weight; lam_prbfit should NOT be, PrbfitTerm "
+                        "follows this knob and rescales with F0.")
 
         if self.lam_prbfit > 0:
             # Same K as F0.  The measured flat `ref` came off the same detector
@@ -347,22 +320,13 @@ class Rec:
                                    dtype='float32')[:, None], 2, axis=1)
         self.norm_magnifications_gpu = cp.asarray(_nm, dtype='float32')
 
-        # Out-of-grid detector mask, filled by setup_mask in precalc.
-        # Axis-separable per (dist, angle) -- [..., :nz] rows, [..., nz:]
-        # columns, weight = their outer product -- because a dense mask would
-        # cost ~30 GB.  All-ones here, so skipping precalc leaves it unmasked.
-        self.mask_1d = make_pinned([self.ndist, self.local_ntheta, self.nz + self.n],
-                                   dtype='float32')
-        self.mask_1d[:] = 1
-        # The same information in its compact authoritative form: the half-open
-        # keep box (y0, y1, x0, x1) per (dist, angle). Diagnostics only.
-        self.mask_box = np.empty((self.ndist, self.local_ntheta, 4), dtype='int32')
-        self.mask_box[..., 0], self.mask_box[..., 1] = 0, self.nz
-        self.mask_box[..., 2], self.mask_box[..., 3] = 0, self.n
-        # [chunk, nz, 1] and [chunk, 1, n] factors of one mask_1d chunk, set by
-        # the cascade kernels; ones until then, so F0 elsewhere is unmasked
-        self._mask_y = self._mask_x = cp.ones(1, dtype='float32')
-    
+        # Out-of-grid detector mask, filled by setup_mask in precalc: axis-
+        # separable per (dist, angle), [..., :nz] rows and [..., nz:] columns,
+        # because a dense mask would cost ~30 GB.  Ones until then.
+        self.mask_1d, self.mask_box = data_mask.alloc(
+            self.ndist, self.local_ntheta, self.nz, self.n)
+        self._clear_mask()
+
     def BH(self, writer=None):
         vars  = self.vars
         grads = self.grads
@@ -380,28 +344,6 @@ class Rec:
         self.iterate(vars, grads, etas, writer)
         vars["obj"] *= self.norm_const   # undo precalc's normalization
         return vars
-
-    def iterate(self, vars, grads, etas, writer=None):
-        """Main BH iteration loop. Assumes precalc() has already run."""
-        self.time_start = time.time()
-        # Positions are frozen while i < pos_start_iter: rho_sq['pos'] = 0 zeroes
-        # the position gradient, and etas['pos'] starts at exactly 0, so nothing
-        # moves them. At i == pos_start_iter etas['pos'] is still 0, so positions
-        # restart on steepest descent whatever beta the other blocks are at.
-        rho_sq_pos = self.rho_sq['pos']
-        if self.rank == 0 and self.pos_start_iter > self.start_iter:
-            logger.info(f'positions frozen until iter {self.pos_start_iter}')
-        for i in range(self.start_iter, self.niter):
-            self.rho_sq['pos'] = rho_sq_pos if i >= self.pos_start_iter else 0.0
-            with nvtx.annotate(f"::BH:{i}"):
-                self.compute_gradient(vars, grads)
-                alpha, top, bottom = self.compute_step(vars, grads, etas, i)
-                if self.check_approx:
-                    self.check_approximation(vars, etas, top, bottom, alpha,
-                                             i, writer)
-                self.apply_step(vars, etas, alpha)
-                self.log_iter(vars, i, writer)
-        self.rho_sq['pos'] = rho_sq_pos   # a run shorter than pos_start_iter
 
     def setup_shrink(self, vars):
         """On the first call, fit tp_init to shrink_nd over all angles (rank 0
@@ -432,21 +374,10 @@ class Rec:
             logger.warning(f"iter=-1: shrink A*t+B  {shrink.describe(vars['tp'])}")
 
     def setup_mask(self, vars):
-        """Fill mask_1d/mask_box once per level from the initial pos and
-        eff_demag; mask_oob_margin covers the drift.  See data_mask."""
-        margin = float(getattr(self, 'mask_oob_margin', 2.0))
-        ndobj = int(getattr(self, 'ndobj', self.nobj))  # test stubs lack ndobj
-        if not getattr(self, 'mask_oob', True):
-            self.mask_1d[:] = 1
-            self.mask_box[..., 0], self.mask_box[..., 1] = 0, self.nz
-            self.mask_box[..., 2], self.mask_box[..., 3] = 0, self.n
-            if self.rank == 0:
-                logger.warning("data mask: disabled (mask_oob=False)")
-            return
-        geo = (cp.asnumpy(self.eff_demag), vars['pos'],
-               self.n, self.nz, ndobj, self.nzobj, margin)
-        self.mask_1d[:], self.mask_box[:] = data_mask.build(*geo)
-        data_mask.report(self.mask_1d, self.mask_box, *geo, self.cl_mpi.comm)
+        """Out-of-grid detector mask, once per level from the initial pos and
+        eff_demag.  See data_mask."""
+        data_mask.setup(self, cp.asnumpy(self.eff_demag), vars['pos'],
+                        int(getattr(self, 'ndobj', self.nobj)))  # test stubs lack ndobj
 
     def precalc(self, vars):
         """One-time setup at the start of BH: shrinkage, obj normalization,
@@ -488,35 +419,13 @@ class Rec:
             Qgg, Bge, Qee = self.allreduce_scalars(
                 *self.hessian3(vars, grads, etas))
 
-            # Steepest descent on the first iteration: etas is zero there, so
-            # only the 0/0 ratio needs the special case.  The floor at 0 is the
-            # Powell safeguard -- Bge < 0 means beta*e points away from the
-            # descent direction, so dropping it restarts CG.
-            beta = 0.0 if i == self.start_iter else max(Bge / Qee, 0.0)
+            beta = cg_beta(Bge, Qee, i == self.start_iter)
 
             # etas <- beta*etas - grads. Must run *after* the sweep: it
             # overwrites the direction the sweep just read (e_pad views it).
             top, = self.allreduce_scalars(self.update_etas(grads, etas, beta))
 
-            bottom = beta * beta * Qee - 2.0 * beta * Bge + Qgg
-            # A Schur complement (Qgg - Bge^2/Qee): positive quantities that nearly
-            # cancel when beta is large. float64, but warn on a non-positive result
-            # (nonconvex) or on heavy cancellation.
-            scale = abs(beta * beta * Qee) + abs(2.0 * beta * Bge) + abs(Qgg)
-            nonconvex = not bottom > 1e-6 * scale
-
-            if nonconvex:
-                # The quadratic model along eta is concave or flat, so
-                # top/bottom would walk uphill.  top > 0 for any descent
-                # direction, so |bottom| keeps the step downhill -- there is
-                # no objective evaluation here to backtrack against.
-                logger.warning(
-                    f"iter={i}: non-convex alpha denominator bottom={bottom:.6e} "
-                    f"from Qgg={Qgg:.6e} Bge={Bge:.6e} Qee={Qee:.6e} beta={beta:.6e}"
-                    f" -- stepping along |bottom| instead of taking alpha<0")
-                bottom = abs(bottom) if bottom != 0.0 else 1e-6 * scale
-
-            alpha = top / bottom
+            alpha, bottom = cg_alpha(top, beta, Qgg, Bge, Qee, i)
         return alpha, top, bottom
 
     def update_etas(self, grads, etas, beta):
@@ -539,18 +448,6 @@ class Rec:
                 top -= dot_tp / self.rho_sq['tp']
         self.linear_batch(etas['proj'], grads['proj'], beta, -1)
         return top
-
-    def apply_step(self, vars, etas, alpha):
-        """var <- var + alpha*eta for every variable."""
-        for v in vars:
-            self.linear_batch(vars[v], etas[v], 1, alpha)
-
-    def log_iter(self, vars, i, writer):
-        """Error logging + visualization debug for this iter."""
-        with nvtx.annotate(":::BH:calc error", color='gray'):
-            self.error_debug(vars, i)
-        with nvtx.annotate(":::BH:vis_debug", color='gray'):
-            self.vis_debug(vars, i, writer)
 
     def hessian3(self, vars, grads, etas):
         """{B(g,g), B(g,e), B(e,e)} — the same three terms hessian() sums, but
@@ -611,7 +508,7 @@ class Rec:
                 self._t_chunk = t
                 for j in range(nd):
                     self._dist_idx = k0 + j
-                    self._mask_y, self._mask_x = mask[j][:, :self.nz, None], mask[j][:, None, self.nz:]
+                    self._set_mask(mask[j])
                     self._apply_F_cache = {}   # per dist: cascade states are per-dist
                     x = [x_prb[j], x_proj, x_pos[j], x_tp[j]]
                     g = [g_prb[j], g_proj, g_pos[j], g_tp[j]]
@@ -727,7 +624,7 @@ class Rec:
                 self._t_chunk = t
                 for j in range(nd):
                     self._dist_idx = k0 + j
-                    self._mask_y, self._mask_x = mask[j][:, :self.nz, None], mask[j][:, None, self.nz:]
+                    self._set_mask(mask[j])
                     self._apply_F_cache = {}   # per dist: cascade states are per-dist
                     x = [prb[j], proj, pos[j], tp[j]]
                     y = d[j]
@@ -826,254 +723,6 @@ class Rec:
     # p-weighted terms must not be masked again.  See docs/source/pipeline.md
     # for the derivation and for which model to pick.
 
-    def F0(self, x, d):
-        """In: (x0), Out: const.  Dispatch on self.model."""
-        return (self.F0_amp if self.model == 'amplitude' else self.F0_int)(x, d)
-
-    def dF0(self, x, y, d, return_x=False):
-        """In: (x0,y0), Out: const.  Dispatch on self.model."""
-        f = self.dF0_amp if self.model == 'amplitude' else self.dF0_int
-        return f(x, y, d)
-
-    def d2F_dF0(self, x, y, z, w, d):
-        """In: (x0,y0,z0,w0), Out: const.  Dispatch on self.model."""
-        f = self.d2F_dF0_amp if self.model == 'amplitude' else self.d2F_dF0_int
-        return f(x, y, z, w, d)
-
-    def gF0(self, x, y):
-        """In: x, y = F0(F1(..(x)))), Out: y0.  Dispatch on self.model."""
-        return (self.gF0_amp if self.model == 'amplitude' else self.gF0_int)(x, y)
-
-    # ---- intensity model:  F0 = 1/N sum W (J - d)^2,  J = K|x|^2 ----------
-
-    @nvtx.annotate("F0_int", color="green")
-    def F0_int(self, x, d):
-        """F0 = 1/N sum W (J - d)^2,   J = K|x|^2,  W = my*mx."""
-        W = self._mask_y * self._mask_x
-        J = _psf_blur(reprod(x, x), self.psf_w)
-        t = J - d
-        return 1 / self.data_size * cp.sum(W * t * t)
-
-    @nvtx.annotate("dF0_int", color="green")
-    def dF0_int(self, x, y, d):
-        """dF0[y] = 4/N sum p Re(conj(x) y),   p = K[W (J - d)]."""
-        W = self._mask_y * self._mask_x
-        J = _psf_blur(reprod(x, x), self.psf_w)
-        p = _psf_blur(W * (J - d), self.psf_w)
-        return 4 / self.data_size * redot(p * x, y)
-
-    @nvtx.annotate("d2F0_dF0_int", color="purple")
-    def d2F_dF0_int(self, x, y, z, w, d):
-        """d2F0[y,z] = 4/N sum { 2 t Re(conj(x) y) + p Re(conj(z) y) }
-                       + 4/N sum p Re(conj(x) w)        (the w slot, = dF0[w])
-
-            p = K[W (J - d)]
-            t = K[W K Re(conj(x) z)]     <- TWO nested blurs, the mask between
-                                            them; the curvature weight is 1
-        """
-        W = self._mask_y * self._mask_x
-        J = _psf_blur(reprod(x, x), self.psf_w)
-        p = _psf_blur(W * (J - d), self.psf_w)
-        t = _psf_blur(W * _psf_blur(reprod(x, z), self.psf_w), self.psf_w)
-        v = 2 * t * reprod(x, y) + p * reprod(z, y)
-        if w is not None:
-            v += p * reprod(x, w)
-        return 4 / self.data_size * cp.sum(v)
-
-    @nvtx.annotate("gF0_int", color="green")
-    def gF0_int(self, x, y):
-        """grad F0 = (4/N) p x,   p = K[W (J - d)].  y is the data d."""
-        d = y
-        x = self.apply_F_from(x, 1)
-        W = self._mask_y * self._mask_x
-        J = _psf_blur(reprod(x, x), self.psf_w)
-        p = _psf_blur(W * (J - d), self.psf_w)
-        return (np.float32(4 / self.data_size) * p) * x
-
-    # ---- amplitude model:  F0 = 1/N sum W (a - sqrt(d))^2,  a = sqrt(K|x|^2)
-    # a is floored at 1e-3 wherever it is a DENOMINATOR (the two derivatives),
-    # so s/(4a^3) cannot diverge where no signal is predicted; F0 stays exact.
-
-    @nvtx.annotate("F0_amp", color="green")
-    def F0_amp(self, x, d):
-        """F0 = 1/N sum W (sqrt(J) - sqrt(d))^2,   J = K|x|^2,  W = my*mx."""
-        W = self._mask_y * self._mask_x
-        J = _psf_blur(reprod(x, x), self.psf_w)
-        t = cp.sqrt(J) - cp.sqrt(d)
-        return 1 / self.data_size * cp.sum(W * t * t)
-
-    @nvtx.annotate("dF0_amp", color="green")
-    def dF0_amp(self, x, y, d):
-        """dF0[y] = 4/N sum p Re(conj(x) y),   p = K[W (a - sqrt(d))/(2a)],
-        a = max(sqrt(J), floor)."""
-        W = self._mask_y * self._mask_x
-        J = _psf_blur(reprod(x, x), self.psf_w)
-        a = cp.maximum(cp.sqrt(J), np.float32(1e-3))
-        p = _psf_blur(W * 0.5 * (1.0 - cp.sqrt(d) / a), self.psf_w)
-        return 4 / self.data_size * redot(p * x, y)
-
-    @nvtx.annotate("d2F0_dF0_amp", color="purple")
-    def d2F_dF0_amp(self, x, y, z, w, d):
-        """d2F0[y,z] = 4/N sum { 2 t Re(conj(x) y) + p Re(conj(z) y) }
-                       + 4/N sum p Re(conj(x) w)        (the w slot, = dF0[w])
-
-            p = K[W (a - sqrt(d))/(2a)]
-            t = K[W (sqrt(d)/(4 a^3)) K Re(conj(x) z)]   <- TWO nested blurs;
-                                                            the curvature weight
-                                                            sits BETWEEN them,
-                                                            in the mask's slot
-        """
-        W = self._mask_y * self._mask_x
-        # J is built once and kept live: the curvature weight needs it as well
-        # as p does.  u is the INNER convolution of the t term.
-        J = _psf_blur(reprod(x, x), self.psf_w)
-        u = _psf_blur(reprod(x, z), self.psf_w)
-        a = cp.maximum(cp.sqrt(J), np.float32(1e-3))
-        p = _psf_blur(W * 0.5 * (1.0 - cp.sqrt(d) / a), self.psf_w)
-        t = _psf_blur(W * (0.25 * cp.sqrt(d) / (a * a * a)) * u, self.psf_w)
-        v = 2 * t * reprod(x, y) + p * reprod(z, y)
-        if w is not None:
-            v += p * reprod(x, w)
-        return 4 / self.data_size * cp.sum(v)
-
-    @nvtx.annotate("gF0_amp", color="green")
-    def gF0_amp(self, x, y):
-        """grad F0 = (4/N) p x,   p = K[W (a - sqrt(d))/(2a)].  y is the data d."""
-        d = y
-        x = self.apply_F_from(x, 1)
-        W = self._mask_y * self._mask_x
-        J = _psf_blur(reprod(x, x), self.psf_w)
-        a = cp.maximum(cp.sqrt(J), np.float32(1e-3))
-        p = _psf_blur(W * 0.5 * (1.0 - cp.sqrt(d) / a), self.psf_w)
-        return (np.float32(4 / self.data_size) * p) * x
-
-
-    ####### x0 = F1(x11,x12) = D(x11\cdot x12)
-    @nvtx.annotate("F1", color="green")
-    def F1(self, x):
-        """In: (x11,x12), Out: x0. Per-dist: arrays carry singleton dist axis; uses self._dist_idx."""
-
-        x11, x12 = x  # x11: [nz, n], x12: [chunk, nz, n]
-        return self.cl_prop.D(x11 * x12, self._dist_idx)
-
-    @nvtx.annotate("dF1", color="green")
-    def dF1(self, x, y, return_x=True):
-        """In: (x11,x12),(y11,y12) Out: y0. Per-dist."""
-        x11, x12 = x
-        y11, y12 = y
-        y0 = self.cl_prop.D(y11 * x12 + x11 * y12, self._dist_idx)
-        if return_x:
-            x0 = self.cl_prop.D(x11 * x12, self._dist_idx)
-            return x0, y0
-        return y0
-
-    @nvtx.annotate("d2F_dF1", color="purple")
-    def d2F_dF1(self, x, y, z, w):
-        """In: (x11,x12),(y11,y12),(z11,z12) Out: y0. Per-dist."""
-        x11, x12 = x
-        y11, y12 = y
-        z11, z12 = z
-        w11, w12 = w
-
-        if y12 is z12:
-            y0 = 2 * y11 * y12
-        else:
-            y0 = y11 * z12 + z11 * y12
-
-        if w11 is not None:
-            y0 += w11 * x12
-        if w12 is not None:
-            y0 += x11 * w12
-
-        return self.cl_prop.D(y0, self._dist_idx)
-
-    @nvtx.annotate("gF1", color="green")
-    def gF1(self, x, y):
-        """In: x=(x01,x02,x03),(y0) Out: y11,y12. Per-dist."""
-        y0 = y  # [chunk, nz, n]
-        x = self.apply_F_from(x, 2)
-        x11, x12 = x  # x11: [nz, n], x12: [chunk, nz, n]
-        y12 = self.cl_prop.DT(y0, self._dist_idx)
-        y11 = cp.sum(y12 * np.conj(x12), axis=0)  # [nz, n]
-        y12 *= np.conj(x11)
-        return y11, y12
-
-    ######## (x11,x12) = F2(x21,x22) = (x21,e^{1j x22})
-    @staticmethod
-    @cp.fuse()
-    def _F2_fused(x22):
-        return cp.exp(1j * x22)
-
-    @nvtx.annotate("F2", color="green")
-    def F2(self, x):
-        """In: (x21,x22) Out: (x11,x12)"""
-
-        x21, x22 = x
-        x11 = x21
-        x12 = self._F2_fused(x22)
-        return x11, x12
-
-    @staticmethod
-    @cp.fuse()
-    def _dF2_fused(x22, y22):
-        x12 = cp.exp(1j * x22)
-        y12 = x12 * 1j * y22
-        return x12, y12
-
-    @nvtx.annotate("dF2", color="green")
-    def dF2(self, x, y, return_x=True):
-        """In: (x21,x22),(y21,y22) Out: (x11,x12),(y11,y12)"""
-
-        x21, x22 = x
-        y21, y22 = y
-
-        x12, y12 = self._dF2_fused(x22, y22)
-        x11 = x21
-        y11 = y21
-
-        return ([x11, x12], [y11, y12]) if return_x else [y11, y12]
-    
-    @staticmethod
-    @cp.fuse()
-    def _d2F_dF2_fused(x22, y22, z22, w22):
-        y12 = cp.exp(1j * x22) * (-y22 * z22)
-        if w22 is not None:
-            y12 = y12 + cp.exp(1j * x22) * 1j * w22
-        return y12
-
-    @nvtx.annotate("d2F_dF2", color="purple")
-    def d2F_dF2(self, x, y, z, w):
-        """In: (x21,x22),(y21,y22),(z21,z22),(w21,w22) Out: (y11,y12)"""
-
-        x21, x22 = x
-        y21, y22 = y
-        z21, z22 = z
-        w21, w22 = w
-
-        y12 = self._d2F_dF2_fused(x22, y22, z22, w22)
-        y11 = w21
-
-        return [y11, y12]
-    
-    @staticmethod
-    @cp.fuse()
-    def _gF2_fused(x22, y12):
-        return (-1j) * y12 * cp.conj(cp.exp(1j * x22))
-
-    @nvtx.annotate("gF2", color="green")
-    def gF2(self, x, y):
-        """In: x(x01, x02, x03) ,(y11,y12) Out: (y21,y22)"""
-
-        y11, y12 = y
-
-        x = self.apply_F_from(x, 3)
-        x21, x22 = x
-
-        y22 = self._gF2_fused(x22, y12)
-
-        y21 = y11
-        return [y21, y22]
-    
     ####### (x21,x22) = F3(x31,x32,x33,x34) = (x31,S_{x33,x34}(x32))
     #
     # x34 is the per-(theta, axis) demagnification produced by F4, a
@@ -1237,7 +886,7 @@ class Rec:
                 self._t_chunk = c_t
                 for j in range(nd):
                     self._dist_idx = k0 + j
-                    self._mask_y, self._mask_x = c_mask[j][:, :self.nz, None], c_mask[j][:, None, self.nz:]
+                    self._set_mask(c_mask[j])
                     self._apply_F_cache = {}
                     x = [c_prb[j], c_proj, c_pos[j], c_tp[j]]
                     y = self.apply_F_from(x, 1)
@@ -1368,14 +1017,8 @@ class Rec:
                                       index=False)
 
     def gen_data(self, vars, out):
-        """Generate synthetic data. Distances run inside the theta-chunk loop,
-        ndistchunk per pass, so the vars['proj'] chunk is uploaded once for all
-        of them instead of once per distance.
-
-        Writes INTENSITY, K|psi|^2 -- the same convention reader.py now uses and
-        the same quantity F0 compares against, blur included.  (It wrote the
-        amplitude, and was called gen_sqrt_data, while the misfit was on
-        amplitudes.)"""
+        """Synthetic data: the intensity K|psi|^2 that F0 compares against.
+        Distances run inside the theta-chunk loop, ndistchunk per pass."""
 
         self.setup_shrink(vars)
         vars["obj"] /= self.norm_const

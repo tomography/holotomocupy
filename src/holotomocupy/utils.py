@@ -34,24 +34,6 @@ def mshow(a, show=False, figsize=(6, 6), **args):
         plt.show()
 
 
-def mshow_complex(a, show=False, figsize=(14, 6), **args):
-    if show:
-        import matplotlib.pyplot as plt
-        from matplotlib_scalebar.scalebar import ScaleBar
-        if isinstance(a, cp.ndarray):
-            a = a.get()
-        fig, axs = plt.subplots(1, 2, figsize=figsize)
-        im = axs[0].imshow(a.real, cmap="gray", **args)
-        scalebar = ScaleBar(0.015, "um", length_fraction=0.25,
-                            font_properties={"family": "serif"},
-                            location="lower right")
-        axs[0].add_artist(scalebar)
-        fig.colorbar(im, fraction=0.046, pad=0.04)
-        im = axs[1].imshow(a.imag, cmap="gray", **args)
-        fig.colorbar(im, fraction=0.046, pad=0.04)
-        plt.show()
-
-
 def mshow_polar(a, show=False, figsize=(14, 6), **args):
     if show:
         import matplotlib.pyplot as plt
@@ -185,3 +167,17 @@ def log_params(title, params, derived=None, skip=("comm",)):
         for k, v in derived.items():
             lines.append(f"  {k:<{width}} = {_fmt_param(v)}")
     logger.info("\n".join(lines))
+
+
+def apply_args(obj, args, **defaults):
+    """Copy every args field onto obj, then fill the missing ones from defaults.
+
+    A field named like a class attribute (a method) would shadow it for this
+    instance and break the next call, so that is an error here."""
+    for key, value in vars(args).items():
+        if hasattr(type(obj), key):
+            raise ValueError(f"config key {key!r} shadows {type(obj).__name__}.{key}")
+        setattr(obj, key, value)
+    for key, value in defaults.items():
+        if not hasattr(obj, key):
+            setattr(obj, key, value)

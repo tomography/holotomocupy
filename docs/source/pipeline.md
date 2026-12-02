@@ -82,7 +82,7 @@ kernel. `1/data_size` counts every pixel, masked or not — renormalizing would
 silently rescale `lam_prbfit`, `lam_laplacian` and `rho`.
 
 The amplitude path divides by `a`, which can be zero, and `1/a^3` blows up
-long before that. Both denominators are floored at `_AMP_FLOOR`; `F0` itself
+long before that. Both denominators are floored at `AMP_FLOOR` (`solver_core.py`); `F0` itself
 is left exact, so only the derivatives are touched, and only where the model
 predicts essentially no signal.
 

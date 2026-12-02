@@ -31,7 +31,8 @@ import cupy as cp
 from scipy.special import ive
 from scipy.ndimage import convolve1d as cpu_convolve1d
 
-from holotomocupy.rec_mpi import Rec, _psf_taps
+from holotomocupy.rec_mpi import Rec
+from holotomocupy.psf import psf_taps as _psf_taps
 
 # _psf_taps takes the Gaussian sigma in binned detector pixels directly -- the
 # config states that width and nothing converts it -- so these checks, which are

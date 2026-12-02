@@ -13,7 +13,7 @@ import sys
 import numpy as np
 import cupy as cp
 
-from holotomocupy.rec_mpi import _psf_taps, _psf_blur
+from holotomocupy.psf import psf_taps as _psf_taps, psf_blur as _psf_blur
 
 # _psf_taps takes the Gaussian sigma in binned detector pixels and does no
 # conversion of its own, so these checks -- which are all stated in pixels --

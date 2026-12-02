@@ -55,7 +55,8 @@ import cupy as cp
 from mpi4py import MPI
 
 import holotomocupy.rec_mpi as rec_mpi
-from holotomocupy.rec_mpi import Rec, _psf_taps
+from holotomocupy.rec_mpi import Rec
+from holotomocupy.psf import psf_taps as _psf_taps
 from holotomocupy.logger_config import set_log_level
 
 
