@@ -189,16 +189,44 @@ class CascadeLevels:
 
     # ---- F1: (x11, x12) = (prb, exp_proj)  ->  D(x11 * x12) ----------------
 
+    # nprb > n: the propagated field is nprb x nprb; _crop_det takes the detector
+    # window out of it, _pad_det is the adjoint.  Identity unless _cropping.
+    def _check_nprb(self, ny, nx):
+        """Resolve self.nprb (0 = the detector size) and validate it against
+        the detector and the projection grid (ny x nx)."""
+        self.nprb = int(self.nprb) if self.nprb else max(self.n, self.nz)
+        if self.nprb < max(self.n, self.nz) or (self.nprb - self.n) % 2 or (self.nprb - self.nz) % 2:
+            raise ValueError(f"nprb={self.nprb} must be >= the detector size "
+                             f"({self.nz}x{self.n}) and differ from it by an even number")
+        if nx < self.nprb or ny < self.nprb:
+            raise ValueError(f"projection grid {ny}x{nx} is smaller than "
+                             f"the probe window nprb={self.nprb}")
+        self._cropping = self.nprb != self.n or self.nprb != self.nz
+
+    def _crop_det(self, u):
+        if not getattr(self, '_cropping', False):
+            return u
+        oy, ox = (self.nprb - self.nz) // 2, (self.nprb - self.n) // 2
+        return cp.ascontiguousarray(u[..., oy:oy + self.nz, ox:ox + self.n])
+
+    def _pad_det(self, g):
+        if not getattr(self, '_cropping', False):
+            return g
+        oy, ox = (self.nprb - self.nz) // 2, (self.nprb - self.n) // 2
+        out = cp.zeros(g.shape[:-2] + (self.nprb, self.nprb), dtype=g.dtype)
+        out[..., oy:oy + self.nz, ox:ox + self.n] = g
+        return out
+
     def F1(self, x):
         x11, x12 = x
-        return self.cl_prop.D(x11 * x12, self._dist_idx)
+        return self._crop_det(self.cl_prop.D(x11 * x12, self._dist_idx))
 
     def dF1(self, x, y, return_x=True):
         x11, x12 = x
         y11, y12 = y
-        y0 = self.cl_prop.D(y11 * x12 + x11 * y12, self._dist_idx)
+        y0 = self._crop_det(self.cl_prop.D(y11 * x12 + x11 * y12, self._dist_idx))
         if return_x:
-            return self.cl_prop.D(x11 * x12, self._dist_idx), y0
+            return self._crop_det(self.cl_prop.D(x11 * x12, self._dist_idx)), y0
         return y0
 
     def d2F_dF1(self, x, y, z, w):
@@ -214,11 +242,11 @@ class CascadeLevels:
             y0 += w11 * x12
         if w12 is not None:
             y0 += x11 * w12
-        return self.cl_prop.D(y0, self._dist_idx)
+        return self._crop_det(self.cl_prop.D(y0, self._dist_idx))
 
     def gF1(self, x, y):
         x11, x12 = self.apply_F_from(x, 2)
-        y12 = self.cl_prop.DT(y, self._dist_idx)
+        y12 = self.cl_prop.DT(self._pad_det(y), self._dist_idx)
         y11 = cp.sum(y12 * cp.conj(x12), axis=0)       # sum over theta
         y12 *= cp.conj(x11)
         return y11, y12

@@ -205,7 +205,7 @@ class PrbfitTerm:
     _AMP_FLOOR = AMP_FLOOR          # the one floor, solver_core.AMP_FLOOR
 
     def __init__(self, lam, prb_size, ndist, nz, n, cl_prop, psf_w=None,
-                 model='intensity'):
+                 model='intensity', crop=None, pad=None):
         self.lam      = lam
         self.prb_size = prb_size
         self.ndist    = ndist
@@ -213,7 +213,19 @@ class PrbfitTerm:
         self.psf_w    = psf_w
         self.model    = model
         self.amp      = (model == 'amplitude')
+        # nprb > n: only the detector window of D(prb) meets the flat; crop
+        # selects it, pad is its adjoint.  None = identity.
+        ident = lambda a: a
+        self.crop     = crop or ident
+        self.pad      = pad or ident
         self.ref      = cp.empty([ndist, nz, n], dtype='float32')
+
+    def _D(self, prb, j):
+        u = self.cl_prop.D(prb, j)
+        return self.crop(u)
+
+    def _DT(self, g, j):
+        return self.cl_prop.DT(self.pad(g), j)
 
     def _blur(self, x):
         """K x.  Identity when no PSF is configured; K^T = K, so one call serves
@@ -263,8 +275,8 @@ class PrbfitTerm:
         if self.lam == 0:
             return
         for j in range(self.ndist):
-            tmp = self.cl_prop.D(prb[j:j+1], j)
-            td  = self.lam / self.prb_size * self.cl_prop.DT(
+            tmp = self._D(prb[j:j+1], j)
+            td  = self.lam / self.prb_size * self._DT(
                 4 * self._p(tmp, j) * tmp, j)
             contrib = (td * rho_sq_prb)
             if isinstance(grad_prb, cp.ndarray):
@@ -292,9 +304,9 @@ class PrbfitTerm:
             return 0
         out = 0
         for j in range(self.ndist):
-            Dprb   = self.cl_prop.D(prb[j:j+1], j)
-            Ddprb1 = self.cl_prop.D(dprb1[j:j+1], j)
-            Ddprb2 = self.cl_prop.D(dprb2[j:j+1], j)
+            Dprb   = self._D(prb[j:j+1], j)
+            Ddprb1 = self._D(dprb1[j:j+1], j)
+            Ddprb2 = self._D(dprb2[j:j+1], j)
             J  = self._J(Dprb)
             p  = self._p(Dprb, j, J)
             c  = self._c(J, j)
@@ -318,9 +330,9 @@ class PrbfitTerm:
             return 0, 0, 0
         ogg = oge = oee = 0
         for j in range(self.ndist):
-            Dprb = self.cl_prop.D(prb[j:j+1], j)
-            Dg   = self.cl_prop.D(dg[j:j+1], j)
-            De   = self.cl_prop.D(de[j:j+1], j)
+            Dprb = self._D(prb[j:j+1], j)
+            Dg   = self._D(dg[j:j+1], j)
+            De   = self._D(de[j:j+1], j)
             J  = self._J(Dprb)
             p  = self._p(Dprb, j, J)
             c  = self._c(J, j)
@@ -343,7 +355,7 @@ class PrbfitTerm:
             return 0
         out = 0
         for j in range(self.ndist):
-            J = self._J(self.cl_prop.D(prb[j:j+1], j))
+            J = self._J(self._D(prb[j:j+1], j))
             if self.amp:
                 res = cp.sqrt(J) - self.ref[j:j+1]
             else:
@@ -367,5 +379,31 @@ class PrbfitTerm:
         bit-zero.
         Used by tests/perf scripts to seed self.ref so the regularizer has something to fit."""
         for j in range(self.ndist):
-            u = self.cl_prop.D(prb[j:j+1], j)
+            u = self._D(prb[j:j+1], j)
             out[j] = cp.sqrt(self._blur(reprod(u, u)))[0]
+
+
+class Laplacian2DTerm:
+    """lam/size * ||lap x||^2 (periodic 5-point Laplacian); rank-0 term."""
+
+    def __init__(self, lam, size):
+        self.lam = lam
+        self.c = lam / size
+
+    @staticmethod
+    def lap(x):
+        return (cp.roll(x, 1, 0) + cp.roll(x, -1, 0) + cp.roll(x, 1, 1)
+                + cp.roll(x, -1, 1) - 4 * x)
+
+    def energy(self, x):
+        l = self.lap(x)
+        return self.c * cp.sum(reprod(l, l))
+
+    def gradient(self, grad, x):
+        grad += (2 * self.c) * self.lap(self.lap(x))
+
+    def hessian3(self, x, g, e):
+        lg, le = self.lap(g), self.lap(e)
+        s = 2 * self.c
+        return (float(s * cp.sum(reprod(lg, lg))), float(s * cp.sum(reprod(lg, le))),
+                float(s * cp.sum(reprod(le, le))))

@@ -31,7 +31,8 @@ class Rec(CascadeLevels, BHBase):
     def __init__(self, args):
 
         apply_args(self, args, estimate_rho=False, rho_estimate_niter=16,
-                   pos_start_iter=0)   # pos_start_iter: see iterate
+                   pos_start_iter=0,   # pos_start_iter: see iterate
+                   nprb=0)             # nprb: probe window, see _check_nprb
 
         if len(args.rho) != 4:
             raise ValueError(
@@ -64,6 +65,9 @@ class Rec(CascadeLevels, BHBase):
             self.ndobj = self.nobj * 3 // 2
         else:
             self.ndobj = self.nobj
+
+        # Probe window nprb >= detector; 0 = the original model (see _check_nprb).
+        self._check_nprb(self.nzobj, self.ndobj)
 
         # Distances handled per theta chunk (one proj upload serves them all);
         # config ndistchunk, 0 = all.
@@ -137,15 +141,15 @@ class Rec(CascadeLevels, BHBase):
             f"pitch={self.cl_tomo.nd / self.cl_tomo.n:g}")
         # cuFFTDx JIT compile: rank 0 builds the .so, then all ranks proceed
         if self.rank == 0:
-            cufftdx_precompile(2 * self.nz, 2 * self.n)
+            cufftdx_precompile(2 * self.nprb, 2 * self.nprb)
         self.cl_mpi.comm.Barrier()
-        self.cl_prop  = Propagation(self.n, self.nz, self.nchunk, self.ndist, wavelength, voxelsize, distance)
+        self.cl_prop  = Propagation(self.nprb, self.nprb, self.nchunk, self.ndist, wavelength, voxelsize, distance)
         shift_type = getattr(args, 'shift_type', 'cubic')
         self.shift_type = shift_type
         if shift_type == 'fft':
-            self.cl_shift = ShiftFFT(self.n, self.ndobj, self.nz, self.nzobj, self.nchunk)
+            self.cl_shift = ShiftFFT(self.nprb, self.ndobj, self.nprb, self.nzobj, self.nchunk)
         elif shift_type == 'cubic':
-            self.cl_shift = Shift(self.n, self.ndobj, self.nz, self.nzobj, self.nchunk)
+            self.cl_shift = Shift(self.nprb, self.ndobj, self.nprb, self.nzobj, self.nchunk)
         else:
             raise ValueError(f"shift_type must be 'cubic' or 'fft', got {shift_type!r}")
         if self.lam_laplacian > 0:
@@ -167,7 +171,8 @@ class Rec(CascadeLevels, BHBase):
             # misfit and not the other would make the probe absorb the PSF.
             self.cl_prb_term = PrbfitTerm(self.lam_prbfit, self.prb_size,
                                           self.ndist, self.nz, self.n, self.cl_prop,
-                                          psf_w=self.psf_w, model=self.model)
+                                          psf_w=self.psf_w, model=self.model,
+                                          crop=self._crop_det, pad=self._pad_det)
 
         self.alloc_arrays()
        
@@ -211,12 +216,14 @@ class Rec(CascadeLevels, BHBase):
         obj  = self.nchunk * obj_slab
         proj = self.nchunk * self.nzobj * self.ndobj * c64
         det  = self.nchunk * self.nz * self.n * f32               # one detector chunk
+        win  = self.nchunk * self.nprb * self.nprb * c64          # one probe-window field
         # per distance: data + 3 pos [nchunk, 2] + mask [nchunk, nz+n]
         dist = det + 3 * self.nchunk * 2 * f32 + self.nchunk * (self.nz + self.n) * f32
         sizes = [
             # cascade (hessian/gradient kernels): 3 proj, t, the distance group,
             # and F0's 7 detector temporaries (dF0 peak, tests/psf/bench_f0_mem.py)
-            3 * proj + self.nchunk * f32 + self.ndistchunk * dist + 7 * det,
+            3 * proj + self.nchunk * f32 + self.ndistchunk * dist + 7 * det
+            + (6 * win if self._cropping else 0),     # shifted psi, psi*prb, padded adjoint, ...
             3 * obj,                                              # linear_batch on obj
             # fwd/adj_tomo: proj_tmp is chunked on z, so a chunk holds every angle
             self.nchunk * self.ntheta * self.ndobj * c64 + obj,
@@ -238,7 +245,7 @@ class Rec(CascadeLevels, BHBase):
         allocates everything, so reconstruction is unaffected.
         """
         gen = getattr(self, 'alloc_mode', 'full') == 'gen'
-        prb_shape = [self.ndist, self.nz, self.n]
+        prb_shape = [self.ndist, self.nprb, self.nprb]
         obj_shape = [self.local_nzobj, self.nobj, self.nobj]
         # vars/etas/grads['obj'] alias the padded scratch owned by cl_lap_term when
         # the Laplacian term is active; otherwise plain obj-shape buffers. All

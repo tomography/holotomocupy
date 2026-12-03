@@ -78,7 +78,7 @@ class Cascade:
         # a state the model can actually be at: a random object and probe, a
         # small displacement, and a non-zero shrink so F4 is not the identity
         self.proj = cp.asarray(_cx(self._pshape) * 0.1)
-        self.prb = cp.asarray(_cx((NZ, N)) + 1.0)
+        self.prb = cp.asarray(_cx((cl.nprb, cl.nprb)) + 1.0)
         self.pos = cp.asarray((2 * (rng.random((NTHETA, 2)) - 0.5)).astype('float32'))
         self.tp = cp.asarray((1e-3 * rng.standard_normal((2, 2))).astype('float32'))
         self.d = cp.asarray(np.abs(rng.standard_normal((NTHETA, NZ, N))).astype('float32') + 0.5)
@@ -88,7 +88,7 @@ class Cascade:
         return [self.prb, self.proj, self.pos, self.tp]
 
     def direction(self, scale=1.0):
-        return [cp.asarray(_cx((NZ, N))) * scale,
+        return [cp.asarray(_cx((self.cl.nprb, self.cl.nprb))) * scale,
                 cp.asarray(_cx(self._pshape)) * 0.1 * scale,
                 cp.asarray((rng.random((NTHETA, 2)) - 0.5).astype('float32')) * scale,
                 cp.asarray(rng.standard_normal((2, 2)).astype('float32')) * 1e-2 * scale]
@@ -158,25 +158,32 @@ def _axis(c, k):
 SLOTS = ('prb', 'proj (obj)', 'pos', 'tp (shrink)')
 
 
+NPRBS = (0, 40)        # 0 = the detector-sized probe; 40 > 32 = the probe window
+
+
+def _tag(model, nprb):
+    return f'{model}, nprb={nprb or N}'
+
+
 def test_gradient_is_the_adjoint_of_the_cascade():
     """<gF chain, y> == dF chain [y], per variable and for all of them at once."""
-    for model in ('intensity', 'amplitude'):
-        cl = _rec(model)
+    for model, nprb in [(m, q) for m in ('intensity', 'amplitude') for q in NPRBS]:
+        cl = _rec(model, nprb=nprb)
         c = Cascade(cl)
         g = c.gradient(c.x())
         for k, name in enumerate(SLOTS):
             y = _axis(c, k)
-            close(f'<grad, y> == dF[y] for {name}   [{model}]',
+            close(f'<grad, y> == dF[y] for {name}   [{_tag(model, nprb)}]',
                   c.dot(g, y), c.dvalue(c.x(), y), 2e-3)
         y = c.direction()
-        close(f'<grad, y> == dF[y], all variables   [{model}]',
+        close(f'<grad, y> == dF[y], all variables   [{_tag(model, nprb)}]',
               c.dot(g, y), c.dvalue(c.x(), y), 2e-3)
 
 
 def test_first_derivative_order():
     """value(x+hy) - value - h dF = O(h^2), one variable at a time."""
-    for model in ('intensity', 'amplitude'):
-        cl = _rec(model)
+    for model, nprb in [(m, 0) for m in ('intensity', 'amplitude')]:
+        cl = _rec(model, nprb=nprb)
         c = Cascade(cl)
         x = c.x()
         f0 = c.value(x)
@@ -186,15 +193,15 @@ def test_first_derivative_order():
             e = [abs(c.value(c.step(x, h, y)) - f0 - h * g)
                  for h in HS]
             p = order(HS, e, FLOOR * max(abs(f0), 1.0))
-            check(f'cascade dF order 2, {name}   [{model}]', p > 1.8,
+            check(f'cascade dF order 2, {name}   [{_tag(model, nprb)}]', p > 1.8,
                   f'slope {p:.2f}, {e[0]:.2e} -> {e[-1]:.2e}'
                   + ('  (at float32 rounding)' if p == float('inf') else ''))
 
 
 def test_second_derivative_order():
     """... - h^2/2 d2F = O(h^3): the Hessian chain, one variable at a time."""
-    for model in ('intensity', 'amplitude'):
-        cl = _rec(model)
+    for model, nprb in [(m, 0) for m in ('intensity', 'amplitude')]:
+        cl = _rec(model, nprb=nprb)
         c = Cascade(cl)
         x = c.x()
         f0 = c.value(x)
@@ -204,9 +211,30 @@ def test_second_derivative_order():
             e = [abs(c.value(c.step(x, h, y)) - f0 - h * g - 0.5 * h * h * H)
                  for h in HS]
             p = order(HS, e, FLOOR * max(abs(f0), 1.0))
-            check(f'cascade d2F order 3, {name}   [{model}]', p > 2.5,
+            check(f'cascade d2F order 3, {name}   [{_tag(model, nprb)}]', p > 2.5,
                   f'slope {p:.2f}, {e[0]:.2e} -> {e[-1]:.2e}'
                   + ('  (at float32 rounding)' if p == float('inf') else ''))
+
+
+def test_nprb_derivatives_by_finite_differences():
+    """nprb = 40 > 32: dF and d2F against central differences (the Taylor-order
+    fit sits on float32 noise here); best of three steps."""
+    for model in ('intensity', 'amplitude'):
+        c = Cascade(_rec(model, nprb=40))
+        x = c.x()
+        for k, name in enumerate(SLOTS):
+            y = _axis(c, k)
+            g, H = c.dvalue(x, y), c.d2value(x, y)
+            r1, r2 = [], []
+            for h in (0.05, 0.1, 0.2):
+                fd = (c.value(c.step(x, h, y)) - c.value(c.step(x, -h, y))) / (2 * h)
+                r1.append(abs(fd - g) / max(abs(g), 1e-12))
+                fh = (c.dvalue(c.step(x, h, y), y) - c.dvalue(c.step(x, -h, y), y)) / (2 * h)
+                r2.append(abs(fh - H) / max(abs(H), 1e-12))
+            check(f'nprb dF vs central difference, {name}   [{model}]', min(r1) < 3e-2,
+                  f'best rel {min(r1):.1e}  (dF {g:.4g})')
+            check(f'nprb d2F vs differenced dF, {name}   [{model}]', min(r2) < 3e-2,
+                  f'best rel {min(r2):.1e}  (d2F {H:.4g})')
 
 
 def test_levels_are_all_exercised():

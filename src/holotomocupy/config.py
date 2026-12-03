@@ -215,6 +215,9 @@ def parse_args(config_file):
     # magnification != 1 'fft' takes the chirp-z on nearly every call, 7-30x
     # slower and 8-16x the scratch (tests/performance/bench_shift.py).
     args.shift_type    = cfg.str("shift_type", fallback="cubic")
+    # Probe window, px: shift, multiply by the probe, propagate on nprb x nprb,
+    # crop to the detector.  0 = the detector size.
+    args.nprb          = cfg.int("nprb", fallback=0)
     # Interpolation when a checkpoint is resumed at a finer binning (start_iter
     # > 0): 'nearest' (np.repeat, historical) or 'cubic' (Catmull-Rom).
     args.upsample_type = cfg.str("upsample_type", fallback="nearest")
@@ -271,6 +274,13 @@ def _nfp_knobs(cfg, args, checkpoint_step):
     args.data_pixel_k   = cfg.float("data_pixel_k",   fallback=8.0)
     # Detector PSF sigma in px of the grid the data is on (unbinned for NFP).
     args.psf_sigma = cfg.float("psf_sigma", fallback=0.0)
+    # Probe-fit weight to the measured flat (as in step 6); 0 = off.
+    args.lam_prbfit = cfg.float("lam_prbfit", fallback=0.0)
+    # Probe window, px: shift, multiply by the probe, propagate on nprb x nprb,
+    # crop to the detector.  0 = n; nprb - n even.
+    args.nprb = cfg.int("nprb", fallback=0)
+    # Laplacian penalty on the projection, (lam / nobj^2) ||lap proj||^2; 0 = off.
+    args.lam_laplacian = cfg.float("lam_laplacian", fallback=0.0)
     # 'amplitude' (default) or 'intensity'; orthogonal to psf_sigma.
     args.model = _parse_model(cfg)
     # Photon energy in keV; unset takes it from the scan metadata.

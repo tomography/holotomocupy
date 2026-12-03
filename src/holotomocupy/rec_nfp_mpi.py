@@ -17,6 +17,7 @@ from .utils import (make_pinned, mshow, mshow_polar, mshow_pos,
 from .mpi_functions import MPIClass
 from . import rho_search
 from . import data_mask
+from .extra_terms import PrbfitTerm, Laplacian2DTerm
 from .solver_core import CascadeLevels, BHBase, cg_beta, cg_alpha
 from .data_check import report_data
 from .logger_config import logger
@@ -47,7 +48,12 @@ class RecNFP(CascadeLevels, BHBase):
 
         apply_args(self, args, shift_type='fft', estimate_rho=False,
                    rho_estimate_niter=16, rho_trial_error_step=-1,
-                   mask_oob=True, mask_oob_margin=2.0, pos_start_iter=0)
+                   mask_oob=True, mask_oob_margin=2.0, pos_start_iter=0,
+                   lam_prbfit=0.0, nprb=0, lam_laplacian=0.0)
+
+        # Probe window nprb >= n (0 = the original model); the object grid must
+        # hold it plus the shifts.
+        self._check_nprb(self.nzobj, self.nobj)
 
         # cascade: F0 ◦ F1 ◦ F2 ◦ F3
         self.F      = [self.F0,      self.F1,      self.F2,      self.F3]
@@ -59,7 +65,8 @@ class RecNFP(CascadeLevels, BHBase):
         float_item   = np.dtype("float32").itemsize
         complex_item = np.dtype("complex64").itemsize
         # double-buffered data chunks (dominant) + overhead for other proper arrays
-        nbytes = int(multiplier * self.nchunk * (self.nz * self.n * float_item + self.nobj * self.nobj * complex_item))
+        nbytes = int(multiplier * self.nchunk * (self.nz * self.n * float_item + self.nobj * self.nobj * complex_item
+                                                 + self.nprb * self.nprb * complex_item))
 
         # MPI: distribute theta; prb/proj replicated on all ranks
         self.cl_mpi       = MPIClass(args.comm, self.nzobj, self.ntheta, self.nobj, 'complex64')
@@ -94,25 +101,40 @@ class RecNFP(CascadeLevels, BHBase):
         self.cl_chunking = Chunking(nbytes, self.nchunk)
         # cuFFTDx JIT compile: rank 0 builds the .so, then all ranks proceed
         if self.rank == 0:
-            cufftdx_precompile(2 * self.nz, 2 * self.n)
+            cufftdx_precompile(2 * self.nprb, 2 * self.nprb)
         self.cl_mpi.comm.Barrier()
-        self.cl_prop     = Propagation(self.n, self.nz, self.nchunk, 1, wavelength, voxelsize,
+        self.cl_prop     = Propagation(self.nprb, self.nprb, self.nchunk, 1, wavelength, voxelsize,
                                        np.array([distance]))
         # nchunk builds the cuFFT plans up front.  The global plan cache is off
         # (set_size(0) above), so without it ShiftFFT re-plans on every call.
         if self.shift_type == 'fft':
-            self.cl_shift = ShiftFFT(self.n, self.nobj, self.nz, self.nzobj, self.nchunk)
+            self.cl_shift = ShiftFFT(self.nprb, self.nobj, self.nprb, self.nzobj, self.nchunk)
         elif self.shift_type == 'cubic':
-            self.cl_shift = Shift(self.n, self.nobj, self.nz, self.nzobj, self.nchunk)
+            self.cl_shift = Shift(self.nprb, self.nobj, self.nprb, self.nzobj, self.nchunk)
         else:
             raise ValueError(f"shift_type must be 'cubic' or 'fft', got {self.shift_type!r}")
+
+        # Probe-fit to the flat, as in Rec: K|D.prb|^2 -> ref^2.  The caller
+        # fills self.ref (an amplitude, on the data's scale) before BH.
+        if self.lam_prbfit > 0:
+            self.cl_prb_term = PrbfitTerm(self.lam_prbfit, self.nz * self.n, 1,
+                                          self.nz, self.n, self.cl_prop,
+                                          psf_w=self.psf_w, model=self.model,
+                                          crop=self._crop_det, pad=self._pad_det)
+            self.ref = self.cl_prb_term.ref
+            self.ref[:] = 1
+
+        # Laplacian prior on proj: damps the near-Nyquist components the data
+        # barely determine (nprb > n leaks them off the detector).
+        if self.lam_laplacian > 0:
+            self.cl_lap2d = Laplacian2DTerm(self.lam_laplacian, self.nzobj * self.nobj)
 
         self.alloc_arrays()
 
         self.table = pd.DataFrame(columns=["iter", "err", "time"])
 
         self.data_size = self.ntheta * self.nz * self.n
-        self.prb_size  = self.nz * self.n
+        self.prb_size  = self.nz * self.n       # the detector window, not nprb^2
 
         self.gpu_batch    = self.cl_chunking.gpu_batch
         self.redot_batch  = self.cl_chunking.redot_batch
@@ -134,7 +156,7 @@ class RecNFP(CascadeLevels, BHBase):
 
     def alloc_arrays(self):
         self.vars = {
-            'prb':  cp.empty([self.nz, self.n],       dtype='complex64'),
+            'prb':  cp.empty([self.nprb, self.nprb],   dtype='complex64'),
             'proj': cp.zeros([self.nzobj, self.nobj],  dtype='complex64'),
             'pos':  cp.zeros([self.local_ntheta, 2],   dtype='float32'),
         }
@@ -147,7 +169,7 @@ class RecNFP(CascadeLevels, BHBase):
         self._clear_mask()
         self.grads, self.etas = {}, {}
         for ge in self.grads, self.etas:
-            ge['prb']  = cp.zeros([self.nz, self.n],      dtype='complex64')
+            ge['prb']  = cp.zeros([self.nprb, self.nprb],  dtype='complex64')
             ge['proj'] = cp.zeros([self.nzobj, self.nobj], dtype='complex64')
             ge['pos']  = cp.zeros([self.local_ntheta, 2],  dtype='float32')
 
@@ -196,10 +218,17 @@ class RecNFP(CascadeLevels, BHBase):
         The three bilinear forms the step needs, instead of three separate
         `hessian` calls.  The x-chain -- which streams the data and the three
         proj/prb chunks and is essentially all of the cost -- is advanced once
-        and shared.  NFP has no probe-fit or Laplacian term, so this is the
-        whole Hessian.
+        and shared.  The probe-fit term (lam_prbfit) is added on rank 0.
         """
-        return self.hessian_cascade3(vars, grads, etas)
+        hgg, hge, hee = self.hessian_cascade3(vars, grads, etas)
+        if self.rank == 0 and hasattr(self, 'cl_prb_term'):   # prb is replicated
+            pgg, pge, pee = self.cl_prb_term.hessian3(
+                vars['prb'][None], grads['prb'][None], etas['prb'][None])
+            hgg, hge, hee = hgg + float(pgg), hge + float(pge), hee + float(pee)
+        if self.rank == 0 and hasattr(self, 'cl_lap2d'):      # proj is replicated
+            lgg, lge, lee = self.cl_lap2d.hessian3(vars['proj'], grads['proj'], etas['proj'])
+            hgg, hge, hee = hgg + lgg, hge + lge, hee + lee
+        return hgg, hge, hee
 
     @timer
     def hessian_cascade3(self, vars, grads, etas):
@@ -273,6 +302,12 @@ class RecNFP(CascadeLevels, BHBase):
         self.gradients_cascade(vars, grads)
         grads['prb'][:]  = cp.array(self.allreduce(grads['prb'].get()))
         grads['proj'][:] = cp.array(self.allreduce(grads['proj'].get()))
+        if hasattr(self, 'cl_prb_term'):
+            # replicated on every rank, so no allreduce; unscaled, because the
+            # caller multiplies by rho_sq afterwards
+            self.cl_prb_term.gradient(grads['prb'][None], vars['prb'][None], 1.0)
+        if hasattr(self, 'cl_lap2d'):
+            self.cl_lap2d.gradient(grads['proj'], vars['proj'])
 
     @timer
     def gradients_cascade(self, vars, grads):
@@ -390,7 +425,12 @@ class RecNFP(CascadeLevels, BHBase):
 
         _min(self, out, pos, self.data, self.mask_1d[0], prb, proj)
         self._clear_mask()
-        return float(self.allreduce(np.array([out[0].get()], dtype='float32'))[0])
+        e = out[0]
+        if self.rank == 0 and hasattr(self, 'cl_prb_term'):
+            e = e + self.cl_prb_term.energy_local(prb[None])
+        if self.rank == 0 and hasattr(self, 'cl_lap2d'):
+            e = e + self.cl_lap2d.energy(cp.asarray(proj))
+        return float(self.allreduce(np.array([e.get()], dtype='float32'))[0])
 
     def vis_debug(self, vars, i, writer=None):
         if not (i % self.checkpoint_step == 0 and self.checkpoint_step != -1):
