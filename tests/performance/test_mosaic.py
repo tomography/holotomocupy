@@ -412,7 +412,7 @@ cl.vars['prb'][:] = 1                                   # flat probe
 
 logger.info("synthesize data")
 synth_data(cl.data, cl.st_theta, cl.end_theta, ntheta, _ss_dat)
-cl.cl_prb_term.gen_sqrt_ref(cl.vars['prb'], cl.ref)     # ref = |D.prb| for prb = 1
+cl.cl_prb_term.gen_ref(cl.vars['prb'], cl.ref)     # ref = |D.prb| for prb = 1
 
 
 # Where each tile's window lands on the object grid — the same check step6.py

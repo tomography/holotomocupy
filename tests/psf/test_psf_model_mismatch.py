@@ -100,7 +100,7 @@ def run(a, sig_gen, sig_rec, truth, prb, pos, pos_err, theta, nobj, comm,
     cl.vars['prb'][:] = prb
     cl.vars['pos'][:] = pos[cl.st_theta:cl.end_theta].transpose(1, 0, 2)
     cl.gen_data(cl.vars, cl.data)
-    cl.cl_prb_term.gen_sqrt_ref(cl.vars['prb'], cl.ref)   # ref also carries K
+    cl.cl_prb_term.gen_ref(cl.vars['prb'], cl.ref)   # ref also carries K
 
     if a.photons > 0:
         # Poisson on the INTENSITY, after the blur -- a detector counts photons

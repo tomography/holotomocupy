@@ -241,7 +241,7 @@ gen.vars['obj'][:] = OBJ
 gen.vars['prb'][:] = PRB
 gen.vars['pos'][:] = POS
 gen.gen_data(gen.vars, gen.data)
-gen.cl_prb_term.gen_sqrt_ref(gen.vars['prb'], gen.ref)
+gen.cl_prb_term.gen_ref(gen.vars['prb'], gen.ref)
 DATA_BLUR = np.array(gen.data)
 free(gen)
 
@@ -267,7 +267,7 @@ def run(psf_sigma, data, niter=8, capture=False):
     cl.data[:] = data
     cl.vars['prb'][:] = PRB
     cl.vars['pos'][:] = POS
-    cl.cl_prb_term.gen_sqrt_ref(cl.vars['prb'], cl.ref)
+    cl.cl_prb_term.gen_ref(cl.vars['prb'], cl.ref)
     cl.vars['obj'][:] = 0
     # start from the TRUE probe.  With prb = 1 the object and the probe share a
     # global complex factor the solver is free to split either way, and the run
@@ -341,8 +341,8 @@ print("4. the generator and the model agree exactly, and only, at the matching s
 # costs an ulp.  Dropping the sqrt from reader.py and gen_data restored it.)
 #
 # cl.min() is F0 + F1 though, and F1 is only ~0, not bit-0: PrbfitTerm keeps
-# `ref` as an AMPLITUDE and squares it at use, so gen_sqrt_ref's sqrt(K|D.prb|^2)
-# and the term's own K|D.prb|^2 differ by the ulp of that round trip.  Hence the
+# `ref` as the intensity K|D.prb|^2 and gen_ref writes the same quantity, but
+# the two are computed by different kernels, so they can differ by an ulp.  Hence the
 # ~1e-16 bound rather than ==0.  Discriminating power is unaffected: the wrong
 # cell reads ~6e-5, eleven orders up.
 def set_proj(cl):
@@ -359,7 +359,7 @@ def misfit(psf_sigma, data, sol):
     cl = Rec(make_args(psf_sigma))
     cl.data[:] = data
     cl.vars['obj'][:], cl.vars['prb'][:], cl.vars['pos'][:] = sol
-    cl.cl_prb_term.gen_sqrt_ref(cl.vars['prb'], cl.ref)
+    cl.cl_prb_term.gen_ref(cl.vars['prb'], cl.ref)
     set_proj(cl)
     v = float(cl.min(cl.vars['prb'], cl.vars['obj'], cl.vars['pos'],
                      cl.vars['proj'], cl.vars['tp']))

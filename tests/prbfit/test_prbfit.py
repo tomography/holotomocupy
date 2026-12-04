@@ -2,8 +2,8 @@
 
     python tests/prbfit/test_prbfit.py
 
-    intensity   F1 = (lam/prb_size) * sum_j || K|D.prb_j|^2       - ref_j^2 ||^2
-    amplitude   F1 = (lam/prb_size) * sum_j || sqrt(K|D.prb_j|^2) - ref_j   ||^2
+    intensity   F1 = (lam/prb_size) * sum_j || K|D.prb_j|^2       - ref_j       ||^2
+    amplitude   F1 = (lam/prb_size) * sum_j || sqrt(K|D.prb_j|^2) - sqrt(ref_j) ||^2
 
 Everything below runs for BOTH models x three psf_sigma, except where noted.
 
@@ -101,7 +101,7 @@ def build(sigma, rng, model='intensity'):
     m = cp.asarray(cplx(NDIST, NZ, N) + off)
     w = taps64(sigma)              # keep the whole test in float64
     t = PrbfitTerm(LAM, PRB_SIZE, NDIST, NZ, N, StubProp(m), psf_w=w, model=model)
-    # ref is an AMPLITUDE (>= 0) for both models; the intensity one squares it
+    # ref is an INTENSITY (>= 0) for both models; the amplitude one takes its sqrt
     # internally.  Offset so the residual is not tiny and both Hessian terms
     # matter, and kept the same relative size as the brightened field.
     t.ref = cp.asarray(np.abs(cplx(NDIST, NZ, N)) + 0.5 + off)
@@ -120,7 +120,7 @@ def ref_energy(t, prb, w):
             wn = cp.asnumpy(w)
             I = np_convolve1d(np_convolve1d(I, wn, axis=-2, mode='wrap'),
                               wn, axis=-1, mode='wrap')
-        res = np.sqrt(I) - ref[j] if t.amp else I - ref[j] ** 2
+        res = np.sqrt(I) - np.sqrt(ref[j]) if t.amp else I - ref[j]
         tot += np.sum(res ** 2)
     return LAM / PRB_SIZE * tot
 
@@ -243,16 +243,16 @@ def main():
             J = t._blur(cp.real(uu) ** 2 + cp.imag(uu) ** 2)
             if t.amp:
                 a = cp.maximum(cp.sqrt(J), t._AMP_FLOOR)
-                half_gp = 0.5 * (1.0 - t.ref[j:j+1] / a)
+                half_gp = 0.5 * (1.0 - cp.sqrt(t.ref[j:j+1]) / a)
             else:
-                half_gp = J - t.ref[j:j+1] ** 2
+                half_gp = J - t.ref[j:j+1]
             man[j:j+1] = LAM / PRB_SIZE * t.cl_prop.DT(4 * t._blur(half_gp) * uu, j)
         r = float(cp.abs(man - g).max()) / float(cp.abs(g).max())
         print(f"gradient == DT(4 K[g-prime(J)/2] u)          rel {r:.2e}")
         if r > 1e-12:
             print("  FAIL"); ok = False
 
-    # --- 6. gen_sqrt_ref is consistent with the term it seeds ----------------
+    # --- 6. gen_ref is consistent with the term it seeds ----------------
     # A ref made from prb must put prb AT the minimum: F1 = 0 and grad F1 = 0.
     # Unblurred, this fails by O(blur^2) once a PSF is on -- the regularizer
     # would then pull the probe by exactly the PSF the model already applies.
@@ -264,14 +264,14 @@ def main():
                          + 1j * rng.standard_normal((NDIST, NZ, N))
                          + (2.0 if t.amp else 0.0))
         t.ref = cp.empty((NDIST, NZ, N), dtype='float64')
-        t.gen_sqrt_ref(prb, t.ref)
+        t.gen_ref(prb, t.ref)
         e = float(t.energy_local(prb))
         # ||ref^2||^2 or ||ref||^2, the natural unit of each model's residual
-        scale = float(cp.sum(t.ref ** (2 if t.amp else 4))) * LAM / PRB_SIZE
+        scale = float(cp.sum(t.ref ** (1 if t.amp else 2))) * LAM / PRB_SIZE
         g = cp.zeros_like(prb)
         t.gradient(g, prb, cp.ones(1, dtype='float64'))
         gn = float(cp.abs(g).max()) / float(cp.abs(prb).max())
-        print(f"gen_sqrt_ref {model[:3]} sigma={sigma:4.1f}  F1 at its own probe"
+        print(f"gen_ref {model[:3]} sigma={sigma:4.1f}  F1 at its own probe"
               f" {e/scale:.2e}   |grad| {gn:.2e}")
         if e / scale > 1e-28 or gn > 1e-12:
             print("  FAIL"); ok = False
