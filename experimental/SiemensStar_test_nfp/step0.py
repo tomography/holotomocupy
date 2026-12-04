@@ -18,7 +18,6 @@ from holotomocupy.config import parse_args_step0_nx
 from holotomocupy.reader import read_nxtomo_meta
 from holotomocupy.utils import *
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from nx_frames import NxFrames
 
 args = parse_args_step0_nx(sys.argv[1])
