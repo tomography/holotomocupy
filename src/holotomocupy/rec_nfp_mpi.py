@@ -115,7 +115,7 @@ class RecNFP(CascadeLevels, BHBase):
             raise ValueError(f"shift_type must be 'cubic' or 'fft', got {self.shift_type!r}")
 
         # Probe-fit to the flat, as in Rec: K|D.prb|^2 -> ref^2.  The caller
-        # fills self.ref (an amplitude, on the data's scale) before BH.
+        # fills self.ref (an intensity, on the data's scale) before BH.
         if self.lam_prbfit > 0:
             self.cl_prb_term = PrbfitTerm(self.lam_prbfit, self.nz * self.n, 1,
                                           self.nz, self.n, self.cl_prop,

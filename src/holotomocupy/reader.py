@@ -399,9 +399,8 @@ class Reader:
         self.comm.Bcast(raw_np, root=0)
         raw = cp.array(raw_np)
         if out is None:
-            out = cp.sqrt(raw)
-        else:
-            cp.sqrt(raw, out=out)
+            return raw
+        out[:] = raw
         return out
 
     def read_checkpoint(self, path, out_obj=None, out_prb=None, out_pos=None,

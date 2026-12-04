@@ -179,8 +179,8 @@ class PrbfitTerm:
     """Probe-fit regularization, the same misfit shape F0 uses (W = 1 here: the
     flat field has no out-of-grid pixels), with the SAME `model` knob::
 
-        intensity   (lam / prb_size) * || K|D·prb|²      - ref² ||²
-        amplitude   (lam / prb_size) * || sqrt(K|D·prb|²) - ref  ||²
+        intensity   (lam / prb_size) * || K|D·prb|²       - ref       ||²
+        amplitude   (lam / prb_size) * || sqrt(K|D·prb|²) - sqrt(ref) ||²
 
     It follows rec_mpi's model rather than being pinned, so this residual and
     F0 rescale together and lam_prbfit carries across a model switch
@@ -198,9 +198,8 @@ class PrbfitTerm:
     up at a zero of the propagated probe, so both denominators are floored at
     _AMP_FLOOR as in F0 -- the energy itself stays exact.
 
-    Owns `ref` ([ndist, nz, n] float32), the reference probe AMPLITUDE; it is
-    squared here, at use, because every producer makes an amplitude.
-    Allocated unconditionally so external code can seed it either way."""
+    Owns `ref` ([ndist, nz, n] float32), the reference probe INTENSITY, like the
+    data; the amplitude model takes its sqrt here, at use."""
 
     _AMP_FLOOR = AMP_FLOOR          # the one floor, solver_core.AMP_FLOOR
 
@@ -238,30 +237,29 @@ class PrbfitTerm:
 
     def _p(self, u, j, J=None):
         """p = K[g'(J)/2], the pointwise weight both derivatives share --
-        (J - ref²) for intensity, (a - ref)/(2a) for amplitude.
+        (J - ref) for intensity, (a - sqrt(ref))/(2a) for amplitude.
 
         The same quantity rec_mpi.dF0 builds for the data term (with W = 1)."""
         if J is None:
             J = self._J(u)
         if self.amp:
             a = cp.maximum(cp.sqrt(J), self._AMP_FLOOR)
-            return self._blur(0.5 * (1.0 - self.ref[j:j+1] / a))
-        r = self.ref[j:j+1] * self.ref[j:j+1]
-        return self._blur(J - r)
+            return self._blur(0.5 * (1.0 - cp.sqrt(self.ref[j:j+1]) / a))
+        return self._blur(J - self.ref[j:j+1])
 
     def _c(self, J, j):
         """g''(J)/2, the pointwise curvature weight: 1 for intensity,
-        ref/(4a³) for amplitude.  Returns None when it is identically 1, so the
+        sqrt(ref)/(4a³) for amplitude.  Returns None when it is identically 1, so the
         intensity path multiplies by nothing."""
         if not self.amp:
             return None
         a = cp.maximum(cp.sqrt(J), self._AMP_FLOOR)
-        return 0.25 * self.ref[j:j+1] / (a * a * a)
+        return 0.25 * cp.sqrt(self.ref[j:j+1]) / (a * a * a)
 
     @timer
     def gradient(self, grad_prb, prb, rho_sq_prb):
         """Add (lam / prb_size) * D^T(4 p · D·prb) * rho_sq_prb to grad_prb in-place,
-        with p = K[K``|D·prb|``² - ref²].
+        with p = K[K``|D·prb|``² - ref].
 
         With u = D·prb, I = |u|², J = K I and f = g(J):
             df = g'(J) · K(dI)     =  K(g'(J)) · dI            (K self-adjoint)
@@ -299,7 +297,7 @@ class PrbfitTerm:
         which is rec_mpi.d2F_dF0's two terms with W = 1 -- its first term is
         written 2 K[c K[Re<x,z>]] Re<x,y>, the same thing with K moved the other
         way.  c is identically 1 for the intensity model (_c returns None and
-        the multiply is skipped) and ref/(4a³) for the amplitude one."""
+        the multiply is skipped) and sqrt(ref)/(4a³) for the amplitude one."""
         if self.lam == 0:
             return 0
         out = 0
@@ -349,7 +347,7 @@ class PrbfitTerm:
 
     def energy_local(self, prb):
         """Local probe-fit energy (lam / prb_size) * Σ_j ||·||², the residual
-        being K``|D·prb_j|``² - ref_j² (intensity) or sqrt(K``|D·prb_j|``²) - ref_j
+        being K``|D·prb_j|``² - ref_j (intensity) or sqrt(K``|D·prb_j|``²) - sqrt(ref_j)
         (amplitude).  Exact -- no floor: nothing divides here."""
         if self.lam == 0:
             return 0
@@ -357,30 +355,20 @@ class PrbfitTerm:
         for j in range(self.ndist):
             J = self._J(self._D(prb[j:j+1], j))
             if self.amp:
-                res = cp.sqrt(J) - self.ref[j:j+1]
+                res = cp.sqrt(J) - cp.sqrt(self.ref[j:j+1])
             else:
-                res = J - self.ref[j:j+1] * self.ref[j:j+1]
+                res = J - self.ref[j:j+1]
             out += self.lam / self.prb_size * cp.sum(res * res)
         return out
 
-    def gen_sqrt_ref(self, prb, out):
-        """Populate `out` with the synthetic reference,
-        ``out[j] = sqrt(K``|D·prb_j|``²)``.
+    def gen_ref(self, prb, out):
+        """Populate `out` with the synthetic reference intensity K|D·prb_j|².
 
-        BLURRED, because it stands in for a measured flat and a measured flat came
-        through the same PSF as the data -- an unblurred synthetic ref would leave
-        F1 = ||K``|D·prb|``² - ref²||² at O(blur²) rather than ~0 at the true probe, i.e.
-        it would pull the probe by exactly the amount of the PSF the model already
-        accounts for.  With psf_w=None this is ``|D·prb|`` as before.
-
-        Still an AMPLITUDE, and still named for the sqrt: `ref` stays an amplitude and
-        PrbfitTerm squares it at use, so every existing seeding call site is unchanged.
-        The sqrt-then-square costs an ulp, so F1 at the truth is ~1e-16 relative, not
-        bit-zero.
-        Used by tests/perf scripts to seed self.ref so the regularizer has something to fit."""
+        Blurred like a measured flat; an unblurred one would pull the probe by
+        the PSF the model already accounts for.  Seeds ref in tests/perf scripts."""
         for j in range(self.ndist):
             u = self._D(prb[j:j+1], j)
-            out[j] = cp.sqrt(self._blur(reprod(u, u)))[0]
+            out[j] = self._blur(reprod(u, u))[0]
 
 
 class Laplacian2DTerm:

@@ -279,7 +279,7 @@ class Rec(CascadeLevels, BHBase):
             'tp':   cp.zeros([self.ndist, 2, 2], dtype='float32'),
         }
         # measurement data; ref is owned by cl_prb_term — aliased here for back-compat
-        # so external code (readers, gen_sqrt_ref out-arg) can keep using cl.ref.
+        # so external code (readers, gen_ref out-arg) can keep using cl.ref.
         self.data = make_pinned([self.ndist, self.local_ntheta, self.nz, self.n], dtype='float32')
         if hasattr(self, 'cl_prb_term'):
             self.ref = self.cl_prb_term.ref
