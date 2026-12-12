@@ -32,7 +32,7 @@ class Rec(CascadeLevels, BHBase):
 
         apply_args(self, args, estimate_rho=False, rho_estimate_niter=16,
                    pos_start_iter=0,   # pos_start_iter: see iterate
-                   nprb=0)             # nprb: probe window, see _check_nprb
+                   nprb=0, detector_mask=None)           # nprb: probe window, see _check_nprb
 
         if len(args.rho) != 4:
             raise ValueError(

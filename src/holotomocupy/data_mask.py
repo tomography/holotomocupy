@@ -88,9 +88,11 @@ def alloc(ndist, ntheta, nz, n):
 
 
 def setup(rec, ed, pos, ndobj):
-    """Fill rec.mask_1d / rec.mask_box from the initial positions pos and the
-    effective demagnification ed, both [ndist, ntheta, 2] (y, x);
-    rec.mask_oob_margin covers the drift, rec.mask_oob=False disables it."""
+    """Fill rec.mask_1d / mask_box from pos and ed ([ndist, ntheta, 2], y/x),
+    then load rec.detector_mask."""
+    import tifffile
+    rec._det_w = (cp.asarray(tifffile.imread(rec.detector_mask), dtype='float32')
+                  if rec.detector_mask else None)
     if not getattr(rec, 'mask_oob', True):
         rec.mask_1d[:] = 1
         rec.mask_box[..., 0], rec.mask_box[..., 1] = 0, rec.nz

@@ -166,6 +166,9 @@ def parse_args(config_file):
     # The margin is slack on top of the worst-case position shift, in det px.
     args.mask_oob        = cfg.bool ("mask_oob",        fallback=True)
     args.mask_oob_margin = cfg.float("mask_oob_margin", fallback=2.0)
+    # 2-D float32 TIFF of detector weights (0 = dead), relative to the config.
+    _dm                  = cfg.opt_str("detector_mask")
+    args.detector_mask   = cfg.rel(_dm) if _dm else None
 
     # Plot the real functional against the quadratic model that picked alpha
     # (Rec.check_approximation), every checkpoint_step iterations.  Not named
@@ -268,6 +271,9 @@ def _nfp_knobs(cfg, args, checkpoint_step):
     # leaves the object grid are dropped; the margin covers the drift.
     args.mask_oob        = cfg.bool ("mask_oob",        fallback=True)
     args.mask_oob_margin = cfg.float("mask_oob_margin", fallback=2.0)
+    # 2-D float32 TIFF of detector weights (0 = dead), relative to the config.
+    _dm                  = cfg.opt_str("detector_mask")
+    args.detector_mask   = cfg.rel(_dm) if _dm else None
     # Data-quality report at the start of BH (data_check.report_data).
     args.inspect_data   = cfg.bool ("inspect_data",   fallback=True)
     args.data_outlier_k = cfg.float("data_outlier_k", fallback=5.0)

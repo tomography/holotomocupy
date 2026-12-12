@@ -48,7 +48,8 @@ class RecNFP(CascadeLevels, BHBase):
 
         apply_args(self, args, shift_type='fft', estimate_rho=False,
                    rho_estimate_niter=16, rho_trial_error_step=-1,
-                   mask_oob=True, mask_oob_margin=2.0, pos_start_iter=0,
+                   mask_oob=True, mask_oob_margin=2.0, detector_mask=None,
+                   pos_start_iter=0,
                    lam_prbfit=0.0, nprb=0, lam_laplacian=0.0)
 
         # Probe window nprb >= n (0 = the original model); the object grid must

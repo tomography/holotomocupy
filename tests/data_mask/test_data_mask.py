@@ -138,6 +138,7 @@ class _Stub:
         self.n, self.nz, self.nobj, self.nzobj = n, nz, nobj, nzobj
         self.ndist, self.local_ntheta = ed.shape[:2]   # ed is [ndist, ntheta, 2]
         self.mask_oob, self.mask_oob_margin = True, margin
+        self.detector_mask = None
         self.eff_demag = cp.asarray(ed.astype('float32'))
         self.mask_1d  = np.ones((self.ndist, self.local_ntheta, nz + n), dtype='float32')
         self.mask_box = np.zeros((self.ndist, self.local_ntheta, 4), dtype='int32')
