@@ -105,7 +105,7 @@ cl = Propagation(1024, 1024, 1, 1, 1e-10, 1e-8, [1e-3])
 print(cl._fused is not None)   # True: fused kernels in use
 ```
 
-If they are not used, the reason is logged at INFO level ("Propagation: unfused path (...)").
+If they are not used, the reason is logged at INFO level ("Propagation: cuPy path (...)", "ShiftFFT: cupy path (...)").
 
 **JIT compilation and MPI**
 
