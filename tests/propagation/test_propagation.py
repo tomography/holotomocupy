@@ -22,20 +22,12 @@ z2  = focustodetectordistance - z1
 distances = (z1 * z2) / focustodetectordistance
 ndist = len(distances)
 
-cl      = Propagation(n, nz, ntheta, ndist, wavelength, voxelsize, distances)
-
-# cuPy-only reference (no cuFFTDx) for correctness and timing comparison.
-# _plan_2d is only created when _use_cufftdx is False at construction,
-# so build it explicitly after flipping the flag.
-import cupyx.scipy.fft as cufft
-cl_cupy = Propagation(n, nz, ntheta, ndist, wavelength, voxelsize, distances)
-cl_cupy._use_cufftdx = False
-if not hasattr(cl_cupy, '_plan_2d'):
-    cl_cupy._plan_2d = cufft.get_fft_plan(cl_cupy._buf_big, axes=(-2, -1), value_type='C2C')
+cl      = Propagation(n, nz, ntheta, ndist, wavelength, voxelsize, distances)               # fused if available
+cl_cupy = Propagation(n, nz, ntheta, ndist, wavelength, voxelsize, distances, fused=False)  # cuPy FFT reference
 
 print(f'n={n}, nz={nz}, ntheta={ntheta}, ndist={ndist}')
 print(f'distances: {distances}')
-print(f'cuFFTDx enabled: {cl._use_cufftdx}')
+print(f'fused enabled: {cl._fused is not None}')
 
 # ── Adjoint test ─────────────────────────────────────────────────────────────
 # Verify <D(psi), phi> = <psi, DT(phi)> for each distance.
@@ -93,7 +85,7 @@ assert out_3d_t.shape == (ntheta, nz, n), f'Expected ({ntheta},{nz},{n}), got {o
 print('\nShape test passed: D and DT return correct shapes for 2D and 3D inputs.')
 
 # ── D / DT correctness ────────────────────────────────────────────────────────
-# Verify that the cuFFTDx-based D and DT match a direct cuPy FFT reference.
+# Verify that the default (fused) D and DT match the cuPy FFT reference.
 
 print('\nD vs D_cupy  max|D - D_cupy| / max|D_cupy|\n')
 print(f'{"j":>3}  {"max|D-D_cupy|":>16}  {"max|D_cupy|":>14}  {"rel. error":>12}')
@@ -137,17 +129,17 @@ def time_fn(fn, nrep=NREP, warm=WARM):
     t1.record(stream); t1.synchronize()
     return cp.cuda.get_elapsed_time(t0, t1) / nrep
 
-t_cufftdx_D  = time_fn(lambda: cl.D(psi, j))
-t_cufftdx_DT = time_fn(lambda: cl.DT(psi, j))
+t_fused_D  = time_fn(lambda: cl.D(psi, j))
+t_fused_DT = time_fn(lambda: cl.DT(psi, j))
 t_cupy_D     = time_fn(lambda: cl_cupy.D(psi, j))
 t_cupy_DT    = time_fn(lambda: cl_cupy.DT(psi, j))
 
-print(f'\n{"Method":<16}  {"cuFFTDx ms":>12}  {"cuPy ms":>10}  {"speedup":>9}')
+print(f'\n{"Method":<16}  {"fused ms":>12}  {"cuPy ms":>10}  {"speedup":>9}')
 print('-' * 54)
-print(f'{"D":<16}  {t_cufftdx_D:>12.3f}  {t_cupy_D:>10.3f}  {t_cupy_D/t_cufftdx_D:>9.2f}x')
-print(f'{"DT":<16}  {t_cufftdx_DT:>12.3f}  {t_cupy_DT:>10.3f}  {t_cupy_DT/t_cufftdx_DT:>9.2f}x')
+print(f'{"D":<16}  {t_fused_D:>12.3f}  {t_cupy_D:>10.3f}  {t_cupy_D/t_fused_D:>9.2f}x')
+print(f'{"DT":<16}  {t_fused_DT:>12.3f}  {t_cupy_DT:>10.3f}  {t_cupy_DT/t_fused_DT:>9.2f}x')
 
-# ── Per-step profiling: D vs D_cupy ──────────────────────────────────────────
+# ── Per-step profiling of the cuPy path ──────────────────────────────────────────
 
 NREP   = 200
 WARM   = 10
@@ -155,49 +147,22 @@ j      = 0
 psi    = (cp.random.randn(ntheta, nz, n) + 1j * cp.random.randn(ntheta, nz, n)).astype('complex64')
 phi    = (cp.random.randn(ntheta, nz, n) + 1j * cp.random.randn(ntheta, nz, n)).astype('complex64')
 
-# Propagation stores the kernel separably (fker_y, fker_x); rebuild the dense
-# 2-D kernel here, since these sub-step timings feed it to conv2d.run directly.
+# Propagation stores the kernel separably (fker_y, fker_x); rebuild the dense 2-D kernel here.
 fker_j = cp.multiply(cl.fker_y[j][:, None], cl.fker_x[j][None, :])
-
-# D sub-steps (cuFFTDx)
-ff_pad = cp.empty([ntheta, 2*nz, 2*n], dtype='complex64')
-cl._fwd_pad(psi, ff_pad)
-y_buf  = cp.empty_like(ff_pad)
-
-steps_D = {
-    '_fwd_pad':    lambda: cl._fwd_pad(psi, ff_pad),
-    'conv2d.run':  lambda: cl._conv2d.run(ff_pad, fker_j, y_buf),
-    'crop':        lambda: y_buf[:, cl.nz//2:-cl.nz//2, cl.n//2:-cl.n//2],
-    'D total':     lambda: cl.D(psi, j),
-}
 
 # D sub-steps (cuPy)
 ff_pad2 = cp.empty([ntheta, 2*nz, 2*n], dtype='complex64')
-cl._fwd_pad(psi, ff_pad2)
+cl_cupy._fwd_pad(psi, ff_pad2)
 ff_fft  = cp.fft.fft2(ff_pad2)
 ff_mul  = ff_fft * fker_j
 
 steps_D_cupy = {
-    '_fwd_pad':       lambda: cl._fwd_pad(psi, ff_pad2),
+    '_fwd_pad':       lambda: cl_cupy._fwd_pad(psi, ff_pad2),
     'fft2':           lambda: cp.fft.fft2(ff_pad2),
     'multiply fker':  lambda: ff_fft.__mul__(fker_j),
     'ifft2(unnorm)':  lambda: cp.fft.ifft2(ff_mul, norm="forward"),
     'crop':           lambda: ff_mul[:, cl.nz//2:-cl.nz//2, cl.n//2:-cl.n//2],
     'D total':        lambda: cl_cupy.D(psi, j),
-}
-
-# DT sub-steps (cuFFTDx)
-ff_zpad = cp.zeros([ntheta, 2*nz, 2*n], dtype='complex64')
-ff_zpad[:, cl.nz//2:-cl.nz//2, cl.n//2:-cl.n//2] = phi
-y_buf2  = cp.empty_like(ff_zpad)
-
-steps_DT = {
-    'zero_pad+copy':  lambda: (cl._buf_big[:ntheta].fill(0),
-                               cl._buf_big[:ntheta].__setitem__(
-                                   (slice(None), slice(cl.nz//2,-cl.nz//2), slice(cl.n//2,-cl.n//2)), phi)),
-    'conv2d.run':     lambda: cl._conv2d.run(ff_zpad, fker_j.conj(), y_buf2),
-    '_adj_pad':       lambda: cl._adj_pad(y_buf2, cp.empty([ntheta, nz, n], dtype='complex64')),
-    'DT total':       lambda: cl.DT(phi, j),
 }
 
 # DT sub-steps (cuPy)
@@ -216,23 +181,13 @@ steps_DT_cupy = {
     'fft2':            lambda: cp.fft.fft2(ff_zpad2),
     'multiply fker_c': lambda: ff_fft3.__mul__(fker_j.conj()),
     'ifft2(unnorm)':   lambda: cp.fft.ifft2(ff_mul3, norm="forward"),
-    '_adj_pad':        lambda: cl._adj_pad(ff_mul3, cp.empty([ntheta, nz, n], dtype='complex64')),
+    '_adj_pad':        lambda: cl_cupy._adj_pad(ff_mul3, cp.empty([ntheta, nz, n], dtype='complex64')),
     'DT total':        lambda: cl_cupy.DT(phi, j),
 }
 
 print(f'\n{"Step":<22}  {"ms":>8}')
-print('── D (cuFFTDx) ───────────────────')
-for name, fn in steps_D.items():
-    print(f'  {name:<20}  {time_fn(fn):>8.3f}')
-
-print()
 print('── D (cuPy) ──────────────────────')
 for name, fn in steps_D_cupy.items():
-    print(f'  {name:<20}  {time_fn(fn):>8.3f}')
-
-print()
-print('── DT (cuFFTDx) ──────────────────')
-for name, fn in steps_DT.items():
     print(f'  {name:<20}  {time_fn(fn):>8.3f}')
 
 print()

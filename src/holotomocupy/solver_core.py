@@ -113,6 +113,8 @@ class CascadeLevels:
 
     F0 = 1/N sum W g(K|x|^2), W the detector mask (see the header above)."""
 
+    _det_w = None   # detector_mask weight [nz, n] (data_mask), None = off
+
     # ---- F0: x0 -> 1/N sum W g(K|x0|^2) -----------------------------------
 
     def _init_misfit(self, args):
@@ -144,8 +146,9 @@ class CascadeLevels:
         self._mask_y = self._mask_x = cp.ones(1, dtype='float32')
 
     def _data_mask(self):
-        """The detector mask W = my*mx of the chunk set by _set_mask."""
-        return self._mask_y * self._mask_x
+        """W = my*mx (* detector_mask weight) of the chunk set by _set_mask."""
+        W = self._mask_y * self._mask_x
+        return W if self._det_w is None else W * self._det_w
 
     def _blur(self, x):
         """K x; K^T = K (see psf.psf_blur), so one call serves both directions."""

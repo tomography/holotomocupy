@@ -46,6 +46,9 @@ ap.add_argument('--plan', action='store_true',
                 help='print sizes and the memory they need, then exit without allocating')
 ap.add_argument('--nranks', type=int, default=0,
                 help='rank count to assume in --plan (default: the actual MPI size)')
+ap.add_argument('--shift_type', type=str, default='fft', help="'fft' (default) or 'cubic'")
+ap.add_argument('--fused',  type=int, default=1, help='1: fused cuFFTDx kernels (default), 0: cuPy')
+ap.add_argument('--tp',     type=float, default=0, help='rho for the magnification (0 = not refined)')
 ap.add_argument('--log',    type=str, default='perf.log',
                 help='log file path (rank 0; pass an empty string to disable file logging)')
 args_cli = ap.parse_args()
@@ -66,7 +69,7 @@ ndist           = 4
 # log header and Rec all quote the same number.
 ndistchunk = min(ndistchunk, ndist) if ndistchunk > 0 else ndist
 niter           = args_cli.niter                # short — measures steady-state per-iter cost
-rho             = [1, 0.05, 0.02, 0]
+rho             = [1, 0.05, 0.02, args_cli.tp]
 mask            = 1.1
 lam_prbfit      = 1e-2                           # disable probe-fit regularization
 lam_laplacian   = 0
@@ -74,7 +77,7 @@ start_iter      = 0
 checkpoint_step = -1                            # no disk I/O
 error_step      = 1                            # no cost computation in hot loop
 log_level       = 'DEBUG'
-shift_type ='cubic'
+shift_type      = args_cli.shift_type
 
 # Physics (brain-Y350 style; values are illustrative — perf timing doesn't depend on them)
 energy                  = 17.1
@@ -258,7 +261,7 @@ args = SimpleNamespace(check_approx=False,
     detector_pixelsize=detector_pixelsize,
     theta=np.linspace(0, np.pi, ntheta, endpoint=False).astype('float32'),
     mask=mask,
-    shift_type=shift_type,
+    shift_type=shift_type, fused=bool(args_cli.fused),
     # MPI
     comm=comm,
 )
@@ -269,7 +272,7 @@ if rank == 0:
     logger.warning(f"perf-test: n={n} nz={nz} nobj={nobj} nzobj={nzobj} "
                    f"ntheta={ntheta} ndist={ndist} nchunk={nchunk} "
                    f"ndistchunk={ndistchunk} niter={niter} "
-                   f"nranks={size}")
+                   f"nranks={size} shift_type={shift_type} fused={args_cli.fused} tp={args_cli.tp}")
 cl = Rec(args)
 
 

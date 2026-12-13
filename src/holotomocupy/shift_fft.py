@@ -15,6 +15,8 @@ whatever leaves one edge re-enters the opposite one -- unlike `Shift`, whose
 import cupy as cp
 import cupyx.scipy.fft as cufft
 from .utils import redot
+from .logger_config import logger
+from .shift_fft_fused import ShiftFFTFused
 
 
 def ascontig(x):
@@ -64,7 +66,7 @@ class ShiftFFT():
     Periodic BC on the (nzpsi × npsi) grid; coeff() is the identity.
     """
 
-    def __init__(self, n, npsi, nz, nzpsi, nchunk=None):
+    def __init__(self, n, npsi, nz, nzpsi, nchunk=None, fused=True):
         self.n = n
         self.npsi = npsi
         self.nz = nz
@@ -124,6 +126,15 @@ class ShiftFFT():
         self.j_sq_yb  = ((cp.arange(nz + nzpsi - 1, dtype='float32') - nz // 2) ** 2).astype('float32')
 
         self._unit_mag = {}          # ntheta -> owned ones((ntheta, 2))
+
+        # fused: S/Sadj and the derivatives on cuFFTDx kernels (shift_fft_fused.py) if cuFFTDx is found and
+        # the size splits, else cuPy
+        self._fused = None
+        if fused:
+            try:
+                self._fused = ShiftFFTFused(n, npsi, nz, nzpsi)
+            except (ValueError, RuntimeError, OSError) as e:
+                logger.info(f"ShiftFFT: cupy path ({e})")
 
         self.coeff_cache  = {}
 
@@ -370,6 +381,8 @@ class ShiftFFT():
     # ------------------------------------------------------------------
 
     def S(self, c, r, m):
+        if self._fused is not None:
+            return self._fused.S(c, r, None if self._is_unit_mag(m) else m)
         if not self._is_unit_mag(m):
             r = cp.asarray(r)
             out = self._chirpz_2d(c, m, r[:, 0], r[:, 1], adjoint=False)
@@ -382,6 +395,8 @@ class ShiftFFT():
         return self.from_complex(s[:, :self.nz, :self.n])
 
     def Sadj(self, spsi, r, m):
+        if self._fused is not None:
+            return self._fused.Sadj(spsi, r, None if self._is_unit_mag(m) else m)
         if not self._is_unit_mag(m):
             r = cp.asarray(r)
             out = self._chirpz_2d(spsi, m, r[:, 0], r[:, 1], adjoint=True)
@@ -454,7 +469,10 @@ class ShiftFFT():
 
     def dcurlySc(self, c, r, m, c1, Deltar):
         """∂S(c,r)/∂c · c1 + ∂S(c,r)/∂r · Δr."""
-        if not self._is_unit_mag(m):
+        unit = self._is_unit_mag(m)
+        if self._fused is not None:
+            return self._fused.dS(c, r, None if unit else m, c1, Deltar)
+        if not unit:
             # By linearity of S in its input, this is
             # S(c1 + Δry·∂c/∂y + Δrx·∂c/∂x, r, m), and deriv_factor fuses
             # both spatial derivatives into one spectral multiply.  Summing
@@ -483,7 +501,11 @@ class ShiftFFT():
         """Adjoint of (c1, Δr) → dcurlySc(c, r, m, c1, Δr) applied to Δφ.
         Returns [out1, out2] where out1 = Sadj(Δφ) and
         out2[t, 0/1] = redot(Δφ, ∂S/∂(ry/rx)·c)."""
-        if not self._is_unit_mag(m):
+        unit = self._is_unit_mag(m)
+        if self._fused is not None:
+            out1 = self._fused.Sadj(Deltaphi, r, None if unit else m)
+            return [out1, self._fused.dS_pos_adj(c, out1)]
+        if not unit:
             # out2[t,i] = redot(Δφ, S(∂c/∂rᵢ, r, m)), the spatial derivatives
             # by FFT differentiation.
             ntheta_loc = c.shape[0]
@@ -545,7 +567,10 @@ class ShiftFFT():
 
         Getting it backwards is invisible on the diagonal, where the two
         conventions agree; only the polarization identity sees it."""
-        if not self._is_unit_mag(m):
+        unit = self._is_unit_mag(m)
+        if self._fused is not None:
+            return self._fused.d2S(c, r, None if unit else m, c1, Deltar1, c2, Deltar2)
+        if not unit:
             # Same algebra, by linearity of S, with the combined input handed
             # to the chirp-z as a spectrum.
             C  = self.fft2(self.to_complex(ascontig(c )))
@@ -574,10 +599,9 @@ class ShiftFFT():
         return self.from_complex(s[:, :self.nz, :self.n])
 
     # Magnification-aware *c variants, with m differentiable -- see Rec.F4 in
-    # rec_mpi.py.  They cannot fuse: the direction is e_a = Δr_a − tau_a·Δm_a,
-    # and tau varies over the output, so the derivative fields must be shifted
-    # to the output grid before weighting, one extra ifft2 each.  Δm == 0
-    # short-circuits back to the fused *c methods (every rho[tp] = 0 config).
+    # rec_mpi.py.  The direction e_a = Δr_a − tau_a·Δm_a varies over the output,
+    # so each derivative field is shifted (_shift_spec) and then weighted.
+    # Δm == 0 short-circuits to the *c methods (every rho[tp] = 0 config).
 
     @staticmethod
     def _is_zero(Delta):
@@ -588,6 +612,8 @@ class ShiftFFT():
 
         CONSUMES C -- it is overwritten in place on the m = 1 path.  Every
         caller below passes a freshly built temporary."""
+        if self._fused is not None:
+            return self._fused.S_sum([C], [[1]], [1], r, None if self._is_unit_mag(m) else m)
         if not self._is_unit_mag(m):
             # Hand the spectrum straight to the chirp-z: saves the ifft2 pair
             # and the leading FFT of each axis, four transforms of ten.

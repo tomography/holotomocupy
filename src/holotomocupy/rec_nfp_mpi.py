@@ -21,7 +21,6 @@ from .extra_terms import PrbfitTerm, Laplacian2DTerm
 from .solver_core import CascadeLevels, BHBase, cg_beta, cg_alpha
 from .data_check import report_data
 from .logger_config import logger
-from .conv2d_cufftdx import precompile as cufftdx_precompile
 
 np.set_printoptions(legacy="1.25")
 warnings.filterwarnings("ignore", message=".*peer.*")
@@ -48,8 +47,9 @@ class RecNFP(CascadeLevels, BHBase):
 
         apply_args(self, args, shift_type='fft', estimate_rho=False,
                    rho_estimate_niter=16, rho_trial_error_step=-1,
-                   mask_oob=True, mask_oob_margin=2.0, pos_start_iter=0,
-                   lam_prbfit=0.0, nprb=0, lam_laplacian=0.0)
+                   mask_oob=True, mask_oob_margin=2.0, detector_mask=None,
+                   pos_start_iter=0,
+                   lam_prbfit=0.0, nprb=0, lam_laplacian=0.0, fused=True)
 
         # Probe window nprb >= n (0 = the original model); the object grid must
         # hold it plus the shifts.
@@ -99,16 +99,12 @@ class RecNFP(CascadeLevels, BHBase):
         self._init_misfit(args)
 
         self.cl_chunking = Chunking(nbytes, self.nchunk)
-        # cuFFTDx JIT compile: rank 0 builds the .so, then all ranks proceed
-        if self.rank == 0:
-            cufftdx_precompile(2 * self.nprb, 2 * self.nprb)
-        self.cl_mpi.comm.Barrier()
         self.cl_prop     = Propagation(self.nprb, self.nprb, self.nchunk, 1, wavelength, voxelsize,
-                                       np.array([distance]))
+                                       np.array([distance]), fused=self.fused)
         # nchunk builds the cuFFT plans up front.  The global plan cache is off
         # (set_size(0) above), so without it ShiftFFT re-plans on every call.
         if self.shift_type == 'fft':
-            self.cl_shift = ShiftFFT(self.nprb, self.nobj, self.nprb, self.nzobj, self.nchunk)
+            self.cl_shift = ShiftFFT(self.nprb, self.nobj, self.nprb, self.nzobj, self.nchunk, fused=self.fused)
         elif self.shift_type == 'cubic':
             self.cl_shift = Shift(self.nprb, self.nobj, self.nprb, self.nzobj, self.nchunk)
         else:
@@ -355,8 +351,10 @@ class RecNFP(CascadeLevels, BHBase):
     # and the owned buffer lets ShiftFFT skip its magnification device sync.
 
     def _tiled_coeff(self, psi, n):
-        """Cached coeff(psi) broadcast to [n, ...] for the per-theta shift kernels."""
-        return cp.tile(self.cl_shift.coeff_cached(psi)[None], [n, 1, 1])
+        """Cached coeff(psi) as [n, ...] for the per-theta shift kernels: a broadcast view, no copy.  The
+        fused ShiftFFT reads it as one image; the other paths make it contiguous themselves."""
+        c = self.cl_shift.coeff_cached(psi)[None]
+        return cp.broadcast_to(c, (n,) + c.shape[1:])
 
     def F3(self, x):
         x31, x32, x33 = x

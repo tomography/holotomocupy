@@ -166,6 +166,9 @@ def parse_args(config_file):
     # The margin is slack on top of the worst-case position shift, in det px.
     args.mask_oob        = cfg.bool ("mask_oob",        fallback=True)
     args.mask_oob_margin = cfg.float("mask_oob_margin", fallback=2.0)
+    # 2-D float32 TIFF of detector weights (0 = dead), relative to the config.
+    _dm                  = cfg.opt_str("detector_mask")
+    args.detector_mask   = cfg.rel(_dm) if _dm else None
 
     # Plot the real functional against the quadratic model that picked alpha
     # (Rec.check_approximation), every checkpoint_step iterations.  Not named
@@ -211,10 +214,10 @@ def parse_args(config_file):
         print(f"WARNING: correct3d_extra in {config_file} is retired and "
               f"ignored; step 3 applies the drift now. No file at {_stale}, "
               f"so this run is unaffected.")
-    # 'cubic' (B-spline) or 'fft'.  cubic by default here, unlike step 0: with
-    # magnification != 1 'fft' takes the chirp-z on nearly every call, 7-30x
-    # slower and 8-16x the scratch (tests/performance/bench_shift.py).
-    args.shift_type    = cfg.str("shift_type", fallback="cubic")
+    # 'fft' (default; periodic, so nobj must clear n + 2*max|pos|) or 'cubic' (B-spline).
+    args.shift_type    = cfg.str("shift_type", fallback="fft")
+    # Fused cuFFTDx kernels for the propagator and the fft shift (cuPy if cuFFTDx is not found).
+    args.fused         = cfg.bool("fused", fallback=True)
     # Probe window, px: shift, multiply by the probe, propagate on nprb x nprb,
     # crop to the detector.  0 = the detector size.
     args.nprb          = cfg.int("nprb", fallback=0)
@@ -268,6 +271,9 @@ def _nfp_knobs(cfg, args, checkpoint_step):
     # leaves the object grid are dropped; the margin covers the drift.
     args.mask_oob        = cfg.bool ("mask_oob",        fallback=True)
     args.mask_oob_margin = cfg.float("mask_oob_margin", fallback=2.0)
+    # 2-D float32 TIFF of detector weights (0 = dead), relative to the config.
+    _dm                  = cfg.opt_str("detector_mask")
+    args.detector_mask   = cfg.rel(_dm) if _dm else None
     # Data-quality report at the start of BH (data_check.report_data).
     args.inspect_data   = cfg.bool ("inspect_data",   fallback=True)
     args.data_outlier_k = cfg.float("data_outlier_k", fallback=5.0)
@@ -287,6 +293,8 @@ def _nfp_knobs(cfg, args, checkpoint_step):
     args.energy = cfg.float("energy", fallback=None)
     # 'fft' (default; periodic, so nobj must clear n + 2*max|pos|) or 'cubic'.
     args.shift_type = cfg.str("shift_type", fallback="fft")
+    # Fused cuFFTDx kernels for the propagator and the fft shift (cuPy if cuFFTDx is not found).
+    args.fused = cfg.bool("fused", fallback=True)
 
 
 def parse_args_step0(config_file):

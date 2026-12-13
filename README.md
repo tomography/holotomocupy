@@ -58,18 +58,24 @@ tests.
 | nvtx | NVIDIA NVTX profiling markers (used in the BH solver loop) |
 | dxchange | Tomography I/O utilities |
 | matplotlib | Visualization in notebooks |
-| NVIDIA mathDX *(optional)* | Enables the cuFFTDx-based fast Fresnel propagator |
+| NVIDIA mathDX *(optional)* | Enables the fused cuFFTDx kernels for the propagator and the FFT shift |
 
-### Optional: cuFFTDx fast propagator (NVIDIA mathDX)
+### Optional: fused cuFFTDx kernels (NVIDIA mathDX)
 
-The Fresnel propagator (`propagation.py`) has two backends:
+The Fresnel propagator (`propagation.py`, D/D*) and the FFT shift (`shift_fft.py`, S/S* and its
+derivatives dcurlySc / d2curlySc / dcurlySadjc) have two backends:
 
 | Backend | Speed | Requirement |
 |---|---|---|
-| cuPy (default) | baseline | none — works out of the box |
-| cuFFTDx | faster | NVIDIA mathDX + nvcc |
+| cuPy FFT | baseline | none — works out of the box |
+| fused cuFFTDx | 2–2.8x faster | NVIDIA mathDX + nvcc |
 
-The cuFFTDx backend is selected automatically at startup when mathDX is found. If it is unavailable, the package silently falls back to cuPy with no loss of correctness.
+The fused kernels do pad, FFT, multiply, inverse FFT and crop in one pass per axis, so the data cross
+GPU memory far less often. They are used automatically when mathDX and nvcc are found and the FFT size
+is R·M with M a size cuFFTDx supports natively and R ≤ 16 (e.g. 2048, 2592 = 2·1296, 3584 = 7·512,
+5184 = 3·1728); otherwise the cuPy path is used, with no loss of correctness. The config key `fused` (step 6 and
+NFP, default `true`) switches them; `fused=false` forces the cuPy path. The same `fused` argument exists
+on the `Propagation`/`ShiftFFT` constructors.
 
 **1. Download and install mathDX**
 
@@ -85,7 +91,7 @@ tar -xzf nvidia-mathdx-*.tar.gz -C /opt/nvidia
 export MATHDX_ROOT=/opt/nvidia/nvidia-mathdx-25.12.1-cuda13/nvidia/mathdx/25.12
 export NVCC=/usr/local/cuda/bin/nvcc   # or wherever nvcc lives
 # Optional overrides:
-# export CUFFTDX_SM=80          # target SM version (default: 80)
+# export CUFFTDX_SM=80          # target SM version (default: the current GPU)
 # export CUFFTDX_SO_DIR=/tmp    # where JIT-compiled .so files are cached
 ```
 
@@ -95,14 +101,15 @@ Add these lines to your `~/.bashrc` or the job script so they persist.
 
 ```python
 from holotomocupy.propagation import Propagation
-# Should print: "cuFFTDx (mathDX) available — using fast cuFFTDx propagator."
+cl = Propagation(1024, 1024, 1, 1, 1e-10, 1e-8, [1e-3])
+print(cl._fused is not None)   # True: fused kernels in use
 ```
 
-If mathDX is not found you will see a `UserWarning` explaining which path is missing.
+If they are not used, the reason is logged at INFO level ("Propagation: cuPy path (...)", "ShiftFFT: cupy path (...)").
 
 **JIT compilation and MPI**
 
-The first time a new grid size is used, the package JIT-compiles a small CUDA shared library with `nvcc` and caches it in `CUFFTDX_SO_DIR`. In an MPI run, **only rank 0 compiles**; all other ranks wait at a barrier and then load the pre-built library. Subsequent runs reuse the cached `.so` and skip compilation entirely.
+The first time a new grid size is used, the package JIT-compiles a small CUDA shared library with `nvcc` (about 15 s per kernel) and caches it in `CUFFTDX_SO_DIR`. In an MPI run every rank that finds no cached library builds it (each writes a temporary file and renames it into place, so concurrent builds are safe). Subsequent runs reuse the cached `.so` and skip compilation entirely.
 
 ### Environment
 
@@ -366,6 +373,7 @@ nchunk=8                       # projection chunk size (tune to GPU memory)
 start_iter=0                   # resume from this iteration (0 = fresh start)
 upsample_type=nearest          # interpolation when start_iter>0 resumes at a finer
                                # bin: nearest (np.repeat) | cubic (Catmull-Rom)
+fused=true                     # fused cuFFTDx kernels (cuPy if not found) | false = cuPy
 pos_start_iter=0               # hold positions fixed until this iteration (0 = never)
 err_step=8                     # compute/print error every N iterations (-1 = never)
 vis_step=8                     # save checkpoint every N iterations (-1 = never)
@@ -444,9 +452,10 @@ src/holotomocupy/
     paganin.py          # multi-distance Paganin phase retrieval (step 5, demo)
     extra_terms.py      # optional regularisation terms (probe fit, Laplacian)
     esrf_meta.py        # ESRF drop-folder metadata: bin factors, file lookup
-    propagation.py      # Fresnel propagator (cuFFTDx or cuPy backend)
-    conv2d_cufftdx.py   # cuFFTDx JIT wrapper + availability flag
-    cuda/conv2d.cu      # cuFFTDx 2-D convolution kernel source
+    propagation.py      # Fresnel propagator (fused cuFFTDx kernels or cuPy FFT)
+    prop_fused.py       # fused 3-pass D/DT (cuda/prop_fused.cu)
+    shift_fft_fused.py  # fused ShiftFFT S/S* and derivatives (cuda/shift_fft_fused.cu)
+    fft_lines.py        # builds/caches the fused kernels; FFT sizes N = R*M (cuda/fft_lines.cuh)
     chunking.py         # @gpu_batch decorator — auto-chunks over GPU memory limit
     cuda_kernels.py     # raw CUDA kernels (spline interpolation, NUFFT gather/scatter)
     reader.py           # MPI-aware HDF5 reader, raw .vol binary reader, Octave mat loader
