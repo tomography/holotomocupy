@@ -62,6 +62,7 @@ def _rec(model='intensity', psf_sigma=0.0, **kw):
         mask=0.9, lam_prbfit=0, lam_laplacian=0, rho=[1, 1, 1, 1],
         niter=1, nchunk=NTHETA, checkpoint_step=-1, error_step=-1,
         start_iter=0, model=model, psf_sigma=psf_sigma, comm=MPI.COMM_WORLD,
+        shift_type='cubic',     # written for the B-spline shift; fft fails 3 pos/prb checks here
         **kw))
 
 

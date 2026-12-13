@@ -56,11 +56,12 @@ def test_cuda_kernels_compile():
 
 
 def test_fft_backend():
-    from holotomocupy.propagation import cufftdx_available
-    ok = cufftdx_available()
-    # not a failure: the cuPy backend is correct, cuFFTDx is only faster
+    from holotomocupy.propagation import Propagation
+    cl = Propagation(64, 64, 1, 1, 1e-10, 1e-8, [1e-3])
+    # not a failure: the cuPy backend is correct, the fused cuFFTDx kernels are only faster
     check('FFT backend resolved', True,
-          'cuFFTDx' if ok else 'cuPy (set MATHDX_ROOT for cuFFTDx)')
+          'fused cuFFTDx' if cl._fused is not None
+          else 'cuPy (needs nvcc on PATH and MATHDX_ROOT for the fused kernels)')
 
 
 def test_mpi():

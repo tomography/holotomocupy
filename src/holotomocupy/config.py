@@ -214,10 +214,10 @@ def parse_args(config_file):
         print(f"WARNING: correct3d_extra in {config_file} is retired and "
               f"ignored; step 3 applies the drift now. No file at {_stale}, "
               f"so this run is unaffected.")
-    # 'cubic' (B-spline) or 'fft'.  cubic by default here, unlike step 0: with
-    # magnification != 1 'fft' takes the chirp-z on nearly every call, 7-30x
-    # slower and 8-16x the scratch (tests/performance/bench_shift.py).
-    args.shift_type    = cfg.str("shift_type", fallback="cubic")
+    # 'fft' (default; periodic, so nobj must clear n + 2*max|pos|) or 'cubic' (B-spline).
+    args.shift_type    = cfg.str("shift_type", fallback="fft")
+    # Fused cuFFTDx kernels for the propagator and the fft shift (cuPy if cuFFTDx is not found).
+    args.fused         = cfg.bool("fused", fallback=True)
     # Probe window, px: shift, multiply by the probe, propagate on nprb x nprb,
     # crop to the detector.  0 = the detector size.
     args.nprb          = cfg.int("nprb", fallback=0)
@@ -293,6 +293,8 @@ def _nfp_knobs(cfg, args, checkpoint_step):
     args.energy = cfg.float("energy", fallback=None)
     # 'fft' (default; periodic, so nobj must clear n + 2*max|pos|) or 'cubic'.
     args.shift_type = cfg.str("shift_type", fallback="fft")
+    # Fused cuFFTDx kernels for the propagator and the fft shift (cuPy if cuFFTDx is not found).
+    args.fused = cfg.bool("fused", fallback=True)
 
 
 def parse_args_step0(config_file):

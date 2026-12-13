@@ -21,7 +21,6 @@ from .solver_core import CascadeLevels, BHBase, cg_beta, cg_alpha
 from .psf import psf_blur as _psf_blur
 from .mpi_functions import MPIClass
 from .logger_config import logger
-from .conv2d_cufftdx import precompile as cufftdx_precompile
 
 np.set_printoptions(legacy="1.25")
 warnings.filterwarnings("ignore", message=".*peer.*")
@@ -32,7 +31,8 @@ class Rec(CascadeLevels, BHBase):
 
         apply_args(self, args, estimate_rho=False, rho_estimate_niter=16,
                    pos_start_iter=0,   # pos_start_iter: see iterate
-                   nprb=0, detector_mask=None)           # nprb: probe window, see _check_nprb
+                   nprb=0, detector_mask=None,           # nprb: probe window, see _check_nprb
+                   shift_type='fft', fused=True)         # fused: cuFFTDx kernels if found
 
         if len(args.rho) != 4:
             raise ValueError(
@@ -45,14 +45,8 @@ class Rec(CascadeLevels, BHBase):
         self.dF = [self.dF0, self.dF1, self.dF2, self.dF3, self.dF4]
         self.d2F_dF = [self.d2F_dF0, self.d2F_dF1, self.d2F_dF2, self.d2F_dF3, self.d2F_dF4]
 
-        # `nobj` is always the OBJECT width; `ndobj` is the projection/psi
-        # width, what R writes onto and what the cascade below fwd_tomo sees.
-        # At tomo_upsample = 1 they are equal and nothing changes; above it
-        # the object sits on a coarser x/y grid while the projection plane's
-        # FOV, sampling and centre convention are untouched, so pos,
-        # rotation_center_shift, eff_demag, the probe and Propagation all keep
-        # their meaning.  EVEN is required by Tomo, whose +-1 fftshift arrays
-        # and nfreq/2 frequency origin both assume it.
+        # nobj: object width; ndobj: projection (psi) width, equal unless tomo_upsample > 1.
+        # Tomo needs nobj even.
         if self.nobj % 2:
             raise ValueError(f"nobj must be even, got {self.nobj}")
         # dr1 implies detector pitch 1.5; init is pitch 1.
@@ -139,19 +133,14 @@ class Rec(CascadeLevels, BHBase):
             f"tomo operator: method={self.cl_tomo.method}, E={self.cl_tomo.E}, "
             f"nfreq={self.cl_tomo.nfreq}, nd={self.cl_tomo.nd}, "
             f"pitch={self.cl_tomo.nd / self.cl_tomo.n:g}")
-        # cuFFTDx JIT compile: rank 0 builds the .so, then all ranks proceed
-        if self.rank == 0:
-            cufftdx_precompile(2 * self.nprb, 2 * self.nprb)
-        self.cl_mpi.comm.Barrier()
-        self.cl_prop  = Propagation(self.nprb, self.nprb, self.nchunk, self.ndist, wavelength, voxelsize, distance)
-        shift_type = getattr(args, 'shift_type', 'cubic')
-        self.shift_type = shift_type
-        if shift_type == 'fft':
-            self.cl_shift = ShiftFFT(self.nprb, self.ndobj, self.nprb, self.nzobj, self.nchunk)
-        elif shift_type == 'cubic':
+        self.cl_prop  = Propagation(self.nprb, self.nprb, self.nchunk, self.ndist, wavelength, voxelsize, distance,
+                                    fused=self.fused)
+        if self.shift_type == 'fft':
+            self.cl_shift = ShiftFFT(self.nprb, self.ndobj, self.nprb, self.nzobj, self.nchunk, fused=self.fused)
+        elif self.shift_type == 'cubic':
             self.cl_shift = Shift(self.nprb, self.ndobj, self.nprb, self.nzobj, self.nchunk)
         else:
-            raise ValueError(f"shift_type must be 'cubic' or 'fft', got {shift_type!r}")
+            raise ValueError(f"shift_type must be 'cubic' or 'fft', got {self.shift_type!r}")
         if self.lam_laplacian > 0:
             self.cl_lap_term = LaplacianTerm(self.lam_laplacian, self.obj_size,
                                              self.local_nzobj, self.nobj,

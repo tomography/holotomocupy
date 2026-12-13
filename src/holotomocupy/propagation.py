@@ -3,25 +3,17 @@ import cupy as cp
 import cupyx.scipy.fft as cufft
 from .cuda_kernels import pad_fwd_kernel, pad_adj_kernel
 from .logger_config import logger
-try:
-    from .conv2d_cufftdx import Conv2DCUFFTDX, cufftdx_available
-except Exception:
-    def cufftdx_available():
-        return False
 
 
 class Propagation:
     """Functionality for Propagation"""
 
-    def __init__(self, n, nz, ntheta, ndist, wavelength, voxelsize, distance):
+    def __init__(self, n, nz, ntheta, ndist, wavelength, voxelsize, distance, fused=True):
         self.n       = n
         self.nz      = nz
         self.wavelength = wavelength
         self.voxelsize = voxelsize
         self.distance = distance
-
-        # Pre-allocated work buffer (avoid per-call allocation)
-        self._buf_big = cp.empty([ntheta, 2 * nz, 2 * n], dtype="complex64")
 
         # Separable 1-D Fresnel phasers (persistent, KB scale):
         #   fker[j] = fker_y[j, :, None] * fker_x[j, None, :]
@@ -35,22 +27,23 @@ class Propagation:
                        / norm).astype('complex64')   # [ndist, 2n]
         self.fker_y =  cp.exp(-1j * cp.pi * wavelength * z * fy[None, :] ** 2
                              ).astype('complex64')   # [ndist, 2nz]
+
+        # fused: 3-pass D/DT (prop_fused.py) if cuFFTDx is found and 2n splits, else cuPy FFT
+        self._fused = None
+        if fused:
+            from .prop_fused import PropFused
+            try:
+                self._fused = PropFused(n, nz)
+                return
+            except (ValueError, RuntimeError, OSError) as e:
+                logger.info(f"Propagation: cuPy path ({e})")
+
+        # Pre-allocated work buffer (avoid per-call allocation)
+        self._buf_big = cp.empty([ntheta, 2 * nz, 2 * n], dtype="complex64")
         # 2-D assembly buffer; reassembled per D/DT call via cp.multiply(out=).
         self._fker_buf = cp.empty([2 * nz, 2 * n], dtype='complex64')
+        self._plan_2d = cufft.get_fft_plan(self._buf_big, axes=(-2, -1), value_type='C2C')
 
-        # cuFFTDx handle (optional — falls back to cuPy if unavailable).
-        # JIT compilation is expected to have been done already by rank 0 via
-        # cufftdx_precompile() in rec_mpi.py / rec_nfp_mpi.py before this constructor is called.
-        self._use_cufftdx = cufftdx_available()
-        if self._use_cufftdx:
-            try:
-                self._conv2d = Conv2DCUFFTDX(2 * nz, 2 * n)
-            except Exception as e:
-                logger.warning(f"cuFFTDx unavailable ({e}), falling back to cuPy FFT.")
-                self._use_cufftdx = False
-        if not self._use_cufftdx:
-            self._plan_2d = cufft.get_fft_plan(self._buf_big, axes=(-2, -1), value_type='C2C')
-            
     def _fwd_pad(self, f, fpad):
         """Symmetric padding: f (ntheta, nz, n) -> fpad (ntheta, 2nz, 2n)"""
         ntheta, nz, n = f.shape
@@ -80,6 +73,10 @@ class Propagation:
         if added_dim:
             psi = psi[cp.newaxis]
 
+        if self._fused is not None:
+            out = self._fused.D(psi, self.fker_y[j], self.fker_x[j])
+            return out[0] if added_dim else out
+
         ntheta = psi.shape[0]
         # No fill(0): pad_fwd_kernel writes every element of _buf_big[:ntheta, :, :],
         # and rows ≥ ntheta are decoupled (per-theta FFT) so stale data there is harmless.
@@ -87,14 +84,11 @@ class Propagation:
 
         cp.multiply(self.fker_y[j][:, None], self.fker_x[j][None, :], out=self._fker_buf)
 
-        if self._use_cufftdx:
-            self._conv2d.run(self._buf_big, self._fker_buf, self._buf_big)
-        else:
-            with self._plan_2d:
-                cufft.fft2(self._buf_big, overwrite_x=True)
-            self._buf_big *= self._fker_buf
-            with self._plan_2d:
-                cufft.ifft2(self._buf_big, overwrite_x=True, norm="forward")
+        with self._plan_2d:
+            cufft.fft2(self._buf_big, overwrite_x=True)
+        self._buf_big *= self._fker_buf
+        with self._plan_2d:
+            cufft.ifft2(self._buf_big, overwrite_x=True, norm="forward")
         result = self._buf_big[:ntheta, self.nz // 2 : -self.nz // 2, self.n // 2 : -self.n // 2].copy()
 
         return result[0] if added_dim else result
@@ -106,6 +100,10 @@ class Propagation:
         if added_dim:
             big_psi = big_psi[cp.newaxis]
 
+        if self._fused is not None:
+            out = self._fused.DT(big_psi, self.fker_y[j], self.fker_x[j])
+            return out[0] if added_dim else out
+
         ntheta = big_psi.shape[0]
         self._buf_big.fill(0)
         self._buf_big[:ntheta, self.nz // 2 : -self.nz // 2, self.n // 2 : -self.n // 2] = big_psi
@@ -114,14 +112,11 @@ class Propagation:
         cp.multiply(self.fker_y[j][:, None].conj(),
                     self.fker_x[j][None, :].conj(), out=self._fker_buf)
 
-        if self._use_cufftdx:
-            self._conv2d.run(self._buf_big, self._fker_buf, self._buf_big)
-        else:
-            with self._plan_2d:
-                cufft.fft2(self._buf_big, overwrite_x=True)
-            self._buf_big *= self._fker_buf
-            with self._plan_2d:
-                cufft.ifft2(self._buf_big, overwrite_x=True, norm="forward")
+        with self._plan_2d:
+            cufft.fft2(self._buf_big, overwrite_x=True)
+        self._buf_big *= self._fker_buf
+        with self._plan_2d:
+            cufft.ifft2(self._buf_big, overwrite_x=True, norm="forward")
 
         result = cp.zeros_like(big_psi)
         self._adj_pad(self._buf_big[:ntheta], result)

@@ -38,16 +38,15 @@ the distance to the truth, which is the one to read.
 
 Two interpolants implement the same operator interface:
 
-* **`cubic`** — B-spline, 4×4 taps, mirrored edges. The default for step 6.
 * **`fft`** — Fourier shift theorem; exact for a band-limited input, so no
   interpolation kernel sits between the object and the position gradient.
-  The default for step 0.
+  Periodic, so the object grid must clear n + 2·max|pos|. The default.
+* **`cubic`** — B-spline, 4×4 taps, mirrored edges.
 
-The split follows the geometry. A multi-distance scan has magnification ≠ 1 at
-every plane but the first, so `fft` takes the chirp-z (Bluestein) path on
-nearly every call: 7–30× slower and 8–16× the scratch memory. Near-field
-ptychography is single-distance, *m* = 1, a plain phase ramp, where `fft` is
-cheap and its exactness helps the position gradient.
+Cost of `fft` against `cubic` with the fused kernels (n = 1024, A100, m ≠ 1):
+about 1.2× for S/S*, ~8× for the derivatives, and 40–70× for the
+magnification-refining variants used when rho[tp] > 0 (still on cuPy).
+`tests/performance/bench_shift.py` measures it.
 
 ## Choosing `upsample_type`: nearest or cubic
 
